@@ -1,0 +1,125 @@
+// Wires the components into one virtual machine and runs it.
+#include <windows.h>
+
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "vw/app.h"
+#include "vw/boot.h"
+#include "vw/hypervisor.h"
+#include "vw/io.h"
+#include "vw/layout.h"
+#include "vw/platform.h"
+
+namespace {
+
+constexpr int kUsageError = 2;
+constexpr int kVmFailure = 125;   // a VM failure, as opposed to a guest exit code
+
+std::string to_utf8(const wchar_t* w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) throw std::runtime_error("could not read the command line");
+    std::string s(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    s.pop_back();   // terminating NUL
+    return s;
+}
+
+int run_vm(const vw::Config& cfg) {
+    using namespace vw;
+    // Declaration order matters: later objects hold references to earlier ones.
+    GuestMemory mem(cfg.ram_bytes);
+    Bus bus;
+    auto hv = Hypervisor::create(mem, bus);
+    auto ioapic = IoApic::create(*hv);
+    auto platform = LegacyPlatform::create(*ioapic, *hv, cfg.ram_bytes);
+    std::unique_ptr<VirtioBlk> disk;
+    if (!cfg.disk.empty())
+        disk = VirtioBlk::create(mem, *ioapic, cfg.disk, cfg.disk_read_only);
+
+    CpuEntry entry;
+    if (!cfg.kernel.empty()) {
+        std::string cmdline = cfg.cmdline;
+        // There is no PCI bus, so Linux learns about the disk from its command line.
+        if (disk) {
+            char dev[64];
+            std::snprintf(dev, sizeof dev, " virtio_mmio.device=4K@0x%llx:%u",
+                          static_cast<unsigned long long>(layout::kVirtioBlkBase),
+                          layout::kGsiVirtio);
+            cmdline += dev;
+        }
+        entry = load_linux(mem, cfg.kernel, cfg.initrd, cmdline);
+    } else {
+        entry = load_flat(mem, cfg.flat);
+    }
+    write_acpi_tables(mem);
+
+    auto console = Console::create();
+    auto serial = Serial::create(*ioapic, *console);
+    ioapic->attach(bus);
+    platform->attach(bus);
+    serial->attach(bus);
+    if (disk) disk->attach(bus);
+    hv->set_eoi_listener(ioapic.get());
+    hv->set_entry(entry);
+
+    platform->start();
+    console->start_input(
+        [&](const uint8_t* data, size_t len) { serial->receive(data, len); },
+        [&] { hv->request_stop(0); });
+
+    RunResult result = hv->run();
+
+    // Silence every other thread before anything is torn down.
+    console->stop_input();
+    platform->stop();
+    serial.reset();    // delivers pending output, so it must go before the console
+    console.reset();   // restore the terminal before printing diagnostics
+
+    switch (result.kind) {
+        case RunResult::Kind::Stopped:
+            return result.exit_code;
+        case RunResult::Kind::TripleFault:
+            std::fprintf(stderr, "\nvirtual-will: the guest crashed (triple fault)\n%s\n",
+                         result.detail.c_str());
+            return kVmFailure;
+        case RunResult::Kind::Error:
+            break;
+    }
+    std::fprintf(stderr, "\nvirtual-will: the VM stopped unexpectedly\n%s\n",
+                 result.detail.c_str());
+    return kVmFailure;
+}
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    vw::Config cfg;
+    try {
+        std::vector<std::string> args;
+        for (int i = 1; i < argc; ++i) args.push_back(to_utf8(argv[i]));
+        cfg = vw::parse_args(args);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "virtual-will: %s\nRun virtual-will --help for usage.\n", e.what());
+        return kUsageError;
+    }
+    try {
+        switch (cfg.action) {
+            case vw::Config::Action::Help:
+                std::fputs(vw::help_text().c_str(), stdout);
+                return 0;
+            case vw::Config::Action::Version:
+                std::printf("%s\n", vw::version_text().c_str());
+                return 0;
+            case vw::Config::Action::Run:
+                break;
+        }
+        return run_vm(cfg);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "virtual-will: %s\n", e.what());
+        return kVmFailure;
+    }
+}

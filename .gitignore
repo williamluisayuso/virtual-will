@@ -1,0 +1,10 @@
+# Build output
+/build/
+/bin/
+
+# Downloaded Linux images and disk images
+/images/
+*.img
+*.iso
+
+__pycache__/
