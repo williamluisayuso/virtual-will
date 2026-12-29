@@ -52,6 +52,11 @@ public:
     virtual void put(const uint8_t* data, size_t len) = 0;
 };
 
+// Programs on this PC that connect to 127.0.0.1:host reach the guest's TCP port.
+struct PortForward {
+    uint16_t host, guest;
+};
+
 // Ethernet frames sent by the guest. Implemented by the user-mode network.
 // Thread-safe, and must not call back into the network card.
 class FrameSink {

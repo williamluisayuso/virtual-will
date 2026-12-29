@@ -18,6 +18,7 @@ struct Config {
     std::string disk;       // --disk <raw image>
     bool disk_read_only = false;            // --read-only, only with --disk
     bool net = false;       // --net
+    std::vector<PortForward> forwards;      // --forward <port>[:<guest port>], only with --net
     uint64_t ram_bytes = 256ull << 20;      // --memory <n>[M|G], bare n = MiB
 };
 

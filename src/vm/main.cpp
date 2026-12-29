@@ -82,7 +82,12 @@ int run_vm(const vw::Config& cfg) {
         ~NetStopper() { if (net) net->stop(); }
     } net_stopper{net.get()};
     platform->start();
-    if (net) net->start([&](const uint8_t* f, size_t len) { card->receive(f, len); });
+    if (net) {
+        auto deliver = [&](const uint8_t* f, size_t len) { card->receive(f, len); };
+        for (PortForward f : net->start(deliver, cfg.forwards))
+            std::fprintf(stderr, "warning: port %u is in use by another program or reserved, so it does not "
+                                 "lead to the guest; try --forward <another port>:%u\r\n", f.host, f.guest);
+    }
     console->start_input(
         [&](const uint8_t* data, size_t len) { serial->receive(data, len); },
         [&] { hv->request_stop(0); });

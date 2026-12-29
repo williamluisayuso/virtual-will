@@ -4,6 +4,7 @@
 // Everything is refused unless it is known to be fine:
 //   - ARP, and IPv4 to public internet addresses
 //   - DHCP, name lookups and ping at the virtual gateway and name server
+//   - answers from forwarded ports; those connections come from the gateway address
 // This PC, its local network and all other special address ranges are refused.
 // IPv6 is not offered to the guest at all.
 #include <cstddef>
@@ -30,6 +31,9 @@ public:
     // The addresses and subnets this PC is on, public ones included.
     void set_local(std::vector<Range> local) { local_ = std::move(local); }
 
+    // Guest TCP ports that programs on this PC may connect to.
+    void set_forwarded(std::vector<uint16_t> ports) { forwarded_ = std::move(ports); }
+
     Verdict from_guest(const uint8_t* frame, size_t len) const;
     bool to_guest(const uint8_t* frame, size_t len) const;
 
@@ -37,6 +41,7 @@ public:
 
 private:
     std::vector<Range> local_;
+    std::vector<uint16_t> forwarded_;
 };
 
 // ICMP "administratively prohibited" answer to a rejected frame, so programs in

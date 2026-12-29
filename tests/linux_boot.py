@@ -3,7 +3,7 @@
 usage: python tests/linux_boot.py basic|disk|reboot|installed|net|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
-import hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import concurrent.futures, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ISO = os.path.join(ROOT, "images", "alpine-virt-3.25.1-x86_64.iso")
@@ -23,9 +23,9 @@ def remove(folder):
 
 
 class VM:
-    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False, net=False):
+    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False, net=False, forwards=()):
         root = " root=/dev/vda rootfstype=ext4" if installed else ""
-        cmd = [os.path.join(ROOT, "bin", "virtual-will.exe"),
+        cmd = [os.environ.get("VW_EXE") or os.path.join(ROOT, "bin", "virtual-will.exe"),
                "--kernel", os.path.join(BOOT, "vmlinuz-virt"),
                "--initrd", os.path.join(BOOT, "initramfs-virt"),
                "--memory", memory, "--disk", disk,
@@ -34,6 +34,8 @@ class VM:
             cmd.append("--read-only")
         if net:
             cmd.append("--net")
+        for f in forwards:
+            cmd += ["--forward", f]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         self.out, self.pos, self.cond, self.eof = "", 0, threading.Condition(), False
@@ -247,6 +249,8 @@ def network():
     print(f"local targets open from Windows: {len(found)} (this PC: {sum(t[0] == lan for t in found)})")
     targets += found
 
+    with socket.create_server(("127.0.0.1", 0)) as a, socket.create_server(("127.0.0.1", 0)) as b:
+        web, up = a.getsockname()[1], b.getsockname()[1]   # two free ports
     folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
     try:
         image = os.path.join(folder, "linux.img")
@@ -293,6 +297,43 @@ def network():
             except TimeoutError:
                 pass
             print(f"blocked: all {len(targets)} local targets")
+            # A website in Linux, seen from Windows and only from here.
+            ok(vm, "apk add -q busybox-extras && mkdir /root/www && echo hello from linux > /root/www/index.html && "
+                   "head -c 30000000 /dev/urandom > /root/www/big && httpd -p 80 -h /root/www", 60)
+            big = ok(vm, "sha256sum /root/www/big").split()[0]
+            site = f"http://127.0.0.1:{web}/"
+
+            def fetch(path):
+                with urllib.request.urlopen(site + path, timeout=30) as r:
+                    return r.read()
+
+            assert fetch("index.html") == b"hello from linux\n"
+            t = time.monotonic()
+            assert hashlib.sha256(fetch("big")).hexdigest() == big, "a file from the guest was damaged"
+            print(f"30 MB from Linux to Windows: correct, {240 / (time.monotonic() - t):.0f} Mbit/s")
+            # Six at once, like a browser.
+            with concurrent.futures.ThreadPoolExecutor(6) as pool:
+                pages = list(pool.map(fetch, ["index.html"] * 200))
+            assert pages == [b"hello from linux\n"] * 200
+            ok(vm, "(nc -l -p 81 > /root/up &) ; sleep 0.5")
+            data = os.urandom(20_000_000)
+            with socket.create_connection(("127.0.0.1", up), 10) as s:
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+                s.settimeout(30)
+                s.recv(1)   # returns when the guest has read everything
+            assert ok(vm, "sha256sum < /root/up").split()[0] == hashlib.sha256(data).hexdigest()
+            assert not reachable(lan, web), "the website is open to the local network"
+            # The forwarded port is no way back into this PC.
+            ok(vm, "killall httpd; sleep 1")
+            here = server.getsockname()[1]
+            assert vm.run(f"curl -sS -m 5 --local-port 80 http://10.0.2.2:{here}/")[0] != 0
+            try:
+                server.accept()
+                raise AssertionError("the guest reached this PC")
+            except TimeoutError:
+                pass
+            print("website in Linux: opens from this PC only")
             # Lose the connection in the middle of a download, then resume it.
             ok(vm, f"(curl -sS --limit-rate 4M -m 6 -o /root/iso {url}; true) & sleep 2; ip link set eth0 down; sleep 1; wait; "
                    "ls -l /root/iso; rc-service networking restart >/dev/null 2>&1", 40)
@@ -318,7 +359,7 @@ def network():
         original = digest(image)
         subprocess.run(tool + ["--enable-network"], check=True, stdout=subprocess.DEVNULL)
         assert digest(os.path.join(folder, "linux-backup.img")) == original, "the backup differs"
-        session(online, net=True, **options)
+        session(online, net=True, forwards=(f"{web}:80", f"{up}:81"), **options)
         session(offline, **options)
         print("PASS net")
     finally:

@@ -39,6 +39,23 @@ uint64_t parse_memory(const std::string& text) {
     return bytes;
 }
 
+uint16_t parse_port(std::string_view digits, const std::string& all) {
+    unsigned n = 0;
+    if (digits.size() <= 5 && digits.find_first_not_of("0123456789") == digits.npos)
+        for (char c : digits) n = n * 10 + unsigned(c - '0');
+    if (n < 1 || n > 65535)
+        fail("--forward: " + quoted(all) + " is not valid; use a port from 1 to 65535, like 8080, or "
+             "<port on this PC>:<port in the guest>, like 8080:80");
+    return uint16_t(n);
+}
+
+PortForward parse_forward(const std::string& text) {
+    const size_t colon = text.find(':');
+    const std::string_view all = text;
+    const uint16_t host = parse_port(all.substr(0, colon), text);
+    return {host, colon == text.npos ? host : parse_port(all.substr(colon + 1), text)};
+}
+
 bool is_help(std::string_view a) { return a == "--help" || a == "-h"; }
 bool is_version(std::string_view a) { return a == "--version" || a == "-V"; }
 
@@ -67,10 +84,11 @@ Config parse_args(const std::vector<std::string>& args) {
 
         const bool is_flag = name == "--read-only" || name == "--net" || is_help(name) || is_version(name);
         const bool takes_value = name == "--kernel" || name == "--flat" || name == "--initrd" ||
-                                 name == "--cmdline" || name == "--disk" || name == "--memory";
+                                 name == "--cmdline" || name == "--disk" || name == "--memory" ||
+                                 name == "--forward";
         if (!is_flag && !takes_value) fail("unknown option " + quoted(name));
         if (is_flag && inline_value) fail(name + " does not take a value");
-        if (!seen.insert(name).second) fail(name + " was given more than once");
+        if (!seen.insert(name).second && name != "--forward") fail(name + " was given more than once");
         if (is_flag) {
             (name == "--net" ? cfg.net : cfg.disk_read_only) = true;   // no other flag gets here
             continue;
@@ -94,6 +112,13 @@ Config parse_args(const std::vector<std::string>& args) {
         else if (name == "--initrd") cfg.initrd = value;
         else if (name == "--cmdline") cfg.cmdline = value;
         else if (name == "--disk") cfg.disk = value;
+        else if (name == "--forward") {
+            const PortForward f = parse_forward(value);
+            for (PortForward other : cfg.forwards)
+                if (other.host == f.host)
+                    fail("--forward: port " + std::to_string(f.host) + " on this PC was given more than once");
+            cfg.forwards.push_back(f);
+        }
         else cfg.ram_bytes = parse_memory(value);
     }
 
@@ -104,6 +129,7 @@ Config parse_args(const std::vector<std::string>& args) {
     for (const char* name : {"--initrd", "--cmdline"})
         if (!kernel && seen.count(name)) fail(std::string(name) + " only works with --kernel");
     if (cfg.disk_read_only && cfg.disk.empty()) fail("--read-only only works with --disk");
+    if (!cfg.forwards.empty() && !cfg.net) fail("--forward only works with --net");
     return cfg;
 }
 
@@ -120,6 +146,9 @@ Options:
   --disk <file>      raw disk image, a multiple of 512 bytes
   --read-only        do not let the guest change the disk (with --disk)
   --net              internet access; this PC and its local network stay blocked
+  --forward <port>   open http://localhost:<port> on this PC to reach that port in
+                     the guest; 8080:80 uses different ports; can be repeated
+                     (with --net; other computers cannot connect)
   --memory <size>    guest RAM, such as 512M or 2G; 16M to 3G (default: 256M)
   -h, --help         show this help
   -V, --version      show the version
@@ -137,6 +166,6 @@ Keys:
 )";
 }
 
-std::string version_text() { return "Virtual Will 0.2.0"; }
+std::string version_text() { return "Virtual Will 0.3.0"; }
 
 }  // namespace vw

@@ -102,6 +102,14 @@ void test_bad_args() {
     CHECK(rejects({"--flat", "f", "--net", "--net"}, {"--net", "more than once"}));
     CHECK(rejects({"--flat", "f", "--net=yes"}, {"--net", "does not take a value"}));
     CHECK(rejects({"--flat", "f", "--read-only=yes"}, {"--read-only", "does not take a value"}));
+    auto fwd = parse_args({"--flat", "f", "--net", "--forward", "8080", "--forward=2222:22", "--forward", "65535:1"}).forwards;
+    CHECK(fwd.size() == 3 && fwd[0].host == 8080 && fwd[0].guest == 8080 && fwd[1].host == 2222 &&
+          fwd[1].guest == 22 && fwd[2].host == 65535 && fwd[2].guest == 1);
+    for (const char* bad : {"0", "65536", "x", ":", "80:", ":80", "80:0", "-1", "+80", " 80", "1:2:3", "99999999999", "0.0.0.0:80"})
+        CHECK(rejects({"--flat", "f", "--net", std::string("--forward=") + bad}, {"--forward", bad}));
+    CHECK(rejects({"--flat", "f", "--net", "--forward", "80", "--forward", "80:81"}, {"80", "more than once"}));
+    CHECK(rejects({"--flat", "f", "--net", "--forward"}, {"--forward", "needs a value"}));
+    CHECK(rejects({"--flat", "f", "--forward", "80"}, {"--forward", "--net"}));
     CHECK(rejects({"--help=x"}, {"--help", "does not take a value"}));
     CHECK(rejects({"--flat", "f", "--initrd", "i"}, {"--initrd", "--kernel"}));
     CHECK(rejects({"--flat", "f", "--cmdline", "c"}, {"--cmdline", "--kernel"}));
@@ -119,10 +127,10 @@ void test_help_and_version() {
 
     std::string help = help_text();
     for (const char* s : {"--kernel", "--flat", "--initrd", "--cmdline", "--disk", "--read-only",
-                          "--memory", "--help", "--version", "Examples", "Ctrl+A X"})
+                          "--memory", "--forward", "--help", "--version", "Examples", "Ctrl+A X"})
         CHECK(help.find(s) != std::string::npos);
     CHECK(help.back() == '\n');
-    CHECK(version_text() == "Virtual Will 0.2.0");
+    CHECK(version_text() == "Virtual Will 0.3.0");
 }
 
 // ---- Input filters ----

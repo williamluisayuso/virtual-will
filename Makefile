@@ -18,6 +18,8 @@ COMPONENTS := core platform io net boot app
 SLIRP := third_party/ucrt64-pkgs/ucrt64
 LDLIBS += -L$(SLIRP)/lib -lslirp -lglib-2.0 -lintl -liconv -lpcre2-8 -lws2_32 -liphlpapi \
   -lole32 -lwinmm -lshlwapi -luuid -latomic
+# Replaces one libslirp function; see the top of src/net/user_net.cpp.
+LDFLAGS += -Wl,--wrap=slirp_listen_wrap
 HEADERS := $(wildcard include/vw/*.h) $(wildcard src/*/*.h)
 obj = $(patsubst src/%.cpp,build/%.o,$(wildcard src/$(1)/*.cpp))
 ALL_OBJ := $(foreach c,$(COMPONENTS) vm,$(call obj,$(c)))

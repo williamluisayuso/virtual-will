@@ -137,6 +137,39 @@ void incoming() {
     CHECK(!in(ip(192, 168, 1, 20)) && !in(ip(127, 0, 0, 1)) && !in(ip(81, 2, 69, 7)) && !in(ip(10, 0, 2, 9)));
 }
 
+// Forwarded ports: the guest may answer, but not start anything itself.
+void answers() {
+    Firewall w;
+    auto tcp = [](uint32_t to, unsigned from_port, uint8_t flags, unsigned fragment = 0, size_t extra = 16) {
+        Bytes payload(extra);
+        if (extra > 9) { payload[8] = 0x50; payload[9] = flags; }
+        Bytes f = packet(net::kGuest, to, kTcp, 50000, payload, fragment);
+        put16(&f[34], from_port);
+        return f;
+    };
+    constexpr uint8_t kSyn = 2, kAck = 16;
+    CHECK(out(w, tcp(net::kGateway, 80, kAck)) == V::Reject);      // nothing forwarded
+    w.set_forwarded({80, 8080});
+    for (unsigned port : {80u, 8080u}) {
+        for (uint8_t f : {kAck, uint8_t(kSyn | kAck), uint8_t(4), uint8_t(17), uint8_t(24)})
+            CHECK(out(w, tcp(net::kGateway, port, f)) == V::Allow);
+        for (uint8_t f : {kSyn, uint8_t(kSyn | 1), uint8_t(kSyn | 8), uint8_t(kSyn | 32), uint8_t(kSyn | 0xC0)})
+            CHECK(out(w, tcp(net::kGateway, port, f)) == V::Reject);
+        CHECK(out(w, tcp(net::kGateway, port, kAck, 0x2000)) == V::Reject);   // fragments hide flags
+        CHECK(out(w, tcp(net::kGateway, port, kAck, 1)) != V::Allow);
+        CHECK(out(w, tcp(net::kGateway, port, kAck, 0, 9)) == V::Reject);     // cut-off header
+        for (uint32_t other : {ip(127, 0, 0, 1), ip(192, 168, 1, 1), ip(10, 0, 2, 9), net::kNameServer})
+            CHECK(out(w, tcp(other, port, kAck)) == V::Reject);
+    }
+    CHECK(out(w, tcp(net::kGateway, 81, kAck)) == V::Reject);
+    Bytes forged = tcp(net::kGateway, 80, kAck);
+    put32(&forged[26], ip(10, 0, 2, 16));
+    CHECK(out(w, forged) == V::Drop);
+    Bytes udp = tcp(net::kGateway, 80, kAck);
+    udp[23] = kUdp;
+    CHECK(out(w, udp) == V::Reject);
+}
+
 void rejection() {
     const Bytes bad = packet(net::kGuest, ip(192, 168, 1, 1), kTcp, 80);
     const Bytes r = net::make_rejection(bad.data(), bad.size());
@@ -238,6 +271,69 @@ void user_net() {
     CHECK(in.frames.empty());
 }
 
+bool connects(uint32_t to, unsigned port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(to);
+    a.sin_port = htons(u_short(port));
+    const bool ok = connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+    closesocket(s);
+    return ok;
+}
+
+void forwarding() {
+    auto n = UserNet::create();
+    Inbox in;
+    auto deliver = [&](const uint8_t* f, size_t len) { in.add(f, len); };
+    unsigned free_port;
+    { Listener l; free_port = l.port; }
+    Listener busy;
+    const auto failed = n->start(deliver, {{uint16_t(free_port), 80}, {uint16_t(busy.port), 81}});
+    CHECK(failed.size() == 1 && failed[0].host == busy.port && failed[0].guest == 81);
+    Bytes arp(42);                                     // tells libslirp where the guest is
+    std::memset(&arp[0], 0xFF, 6);
+    static constexpr uint8_t kMac[6] = {0x52, 0x54, 0, 0x56, 0x57, 1};
+    std::memcpy(&arp[6], kMac, 6);
+    static constexpr uint8_t kArp[8] = {0, 1, 8, 0, 6, 4, 0, 1};
+    put16(&arp[12], 0x0806);
+    std::memcpy(&arp[14], kArp, 8);
+    std::memcpy(&arp[22], kMac, 6);
+    put32(&arp[28], net::kGuest);
+    put32(&arp[38], net::kGateway);
+    n->transmit(arp.data(), arp.size());
+    CHECK(connects(INADDR_LOOPBACK, free_port));
+    CHECK(in.wait([](const Bytes& f) {                 // a SYN to the guest's port 80
+        return f.size() >= 54 && f[23] == kTcp && get32(&f[26]) == net::kGateway &&
+               get32(&f[30]) == net::kGuest && f[36] == 0 && f[37] == 80 && f[47] == 2;
+    }));
+    // A burst, as from a browser: none may be turned away or reset.
+    std::vector<SOCKET> burst(64);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(u_short(free_port));
+    for (SOCKET& s : burst) {
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        u_long on = 1;
+        ioctlsocket(s, FIONBIO, &on);
+        connect(s, reinterpret_cast<sockaddr*>(&to), sizeof to);
+    }
+    Sleep(300);                                        // less than a retry by Windows
+    unsigned good = 0;
+    for (SOCKET s : burst) {
+        WSAPOLLFD p{s, POLLWRNORM, 0};
+        good += WSAPoll(&p, 1, 0) == 1 && p.revents == POLLWRNORM;
+        closesocket(s);
+    }
+    CHECK(good == burst.size());
+    n->stop();
+    CHECK(!connects(INADDR_LOOPBACK, free_port));      // closed again
+    CHECK(n->start(deliver).empty());
+    CHECK(!connects(INADDR_LOOPBACK, free_port));
+    n->stop();
+}
+
 void user_net_fuzz() {
     auto n = UserNet::create();
     Inbox in;
@@ -283,8 +379,10 @@ int main() {
     addresses();
     outgoing();
     incoming();
+    answers();
     rejection();
     user_net();
+    forwarding();
     user_net_fuzz();
     return check_summary("net");
 }

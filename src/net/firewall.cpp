@@ -8,6 +8,7 @@ namespace {
 
 constexpr size_t kEthernet = 14, kMinIp = 20;
 constexpr uint8_t kIcmp = 1, kTcp = 6, kUdp = 17;
+constexpr uint8_t kSyn = 0x02, kAck = 0x10;
 
 uint16_t be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
 uint32_t be32(const uint8_t* p) { return uint32_t(be16(p)) << 16 | be16(p + 2); }
@@ -33,6 +34,8 @@ struct Packet {
     bool first;                  // not a later fragment
     size_t header;               // IP header length
     std::optional<uint16_t> port;   // destination port, if this packet shows it
+    // Source port of a whole TCP packet that does not ask for a new connection.
+    std::optional<uint16_t> answer_from;
 };
 
 std::optional<Packet> parse_ipv4(const uint8_t* f, size_t len) {
@@ -40,9 +43,14 @@ std::optional<Packet> parse_ipv4(const uint8_t* f, size_t len) {
     const uint8_t* p = f + kEthernet;
     const size_t room = len - kEthernet, header = size_t(p[0] & 15) * 4, total = be16(p + 2);
     if (p[0] >> 4 != 4 || header < kMinIp || header > total || total > room) return std::nullopt;
-    Packet k{be32(p + 12), be32(p + 16), p[9], (be16(p + 6) & 0x1FFF) == 0, header, std::nullopt};
+    Packet k{be32(p + 12), be32(p + 16), p[9], (be16(p + 6) & 0x1FFF) == 0, header, {}, {}};
     if (k.first && (k.protocol == kTcp || k.protocol == kUdp) && total >= header + 4)
         k.port = be16(p + header + 2);
+    const bool whole = (be16(p + 6) & 0x3FFF) == 0;
+    if (whole && k.protocol == kTcp && total >= header + 20) {
+        const uint8_t flags = p[header + 13];
+        if (!(flags & kSyn) || (flags & kAck)) k.answer_from = be16(p + header);
+    }
     return k;
 }
 
@@ -72,8 +80,12 @@ Firewall::Verdict Firewall::from_guest(const uint8_t* f, size_t len) const {
     // A later fragment shows no port, so the virtual hosts do not accept any.
     if (p->destination == kGateway && (dhcp || (p->protocol == kIcmp && p->first))) return Verdict::Allow;
     if (p->destination == kNameServer && p->port == 53) return Verdict::Allow;
-    // Only the address we gave out may talk to the internet.
+    // Only the address we gave out may talk to anyone else.
     if (p->source != kGuest) return Verdict::Drop;
+    // libslirp also ignores answers that belong to no connection.
+    if (p->destination == kGateway && p->answer_from &&
+        std::find(forwarded_.begin(), forwarded_.end(), *p->answer_from) != forwarded_.end())
+        return Verdict::Allow;
     const bool known = p->protocol == kTcp || p->protocol == kUdp || p->protocol == kIcmp;
     if (known && is_internet(p->destination)) return Verdict::Allow;
     return p->first && p->protocol != kIcmp && p->destination >> 28 < 14 ? Verdict::Reject

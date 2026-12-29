@@ -58,12 +58,24 @@ backup first.
 
 - Linux cannot reach this PC or its local network, only the internet. Names are
   looked up through Windows.
-- Nothing can connect to Linux from outside. IPv4 only.
+- Other computers cannot connect to Linux. IPv4 only.
 - Websites see the traffic as coming from this PC.
+
+### Open a website that runs in Linux
+Port 8080 in Linux opens at http://localhost:8080 on this PC, and only there. In Linux:
+
+    apk add python3
+    mkdir -p site && echo "Hello from Linux" > site/index.html
+    python3 -m http.server 8080 --directory site
+
+For another port, use for example `.\boot-linux.cmd --forward 8080:80`: first the port
+on this PC, then the one in Linux. Repeat `--forward` for more ports. The server in
+Linux must listen on all addresses (`0.0.0.0`), not only on its own `127.0.0.1`.
+Very small servers can stall if 16 or more connections arrive at once.
 
 End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
 `installed`, `net`, `repeat 5`).
 
 ## Status
-Version 0.2: one CPU, up to 3 GB of RAM, text console, one disk, internet. Tested on an AMD
+Version 0.3: one CPU, up to 3 GB of RAM, text console, one disk, internet. Tested on an AMD
 CPU only. A reboot from inside the guest ends the VM. See [DESIGN.md](DESIGN.md).

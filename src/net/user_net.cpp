@@ -20,6 +20,14 @@
 #include "firewall.h"
 #include "vw/net.h"
 
+// libslirp listens with a queue of one connection, so Windows resets some of the
+// connections a browser opens at the same time. The linker sends libslirp's calls
+// here instead (--wrap in the Makefile).
+extern "C" int __real_slirp_listen_wrap(slirp_os_socket s, int backlog);
+extern "C" int __wrap_slirp_listen_wrap(slirp_os_socket s, int) {
+    return __real_slirp_listen_wrap(s, SOMAXCONN);
+}
+
 namespace vw {
 namespace {
 
@@ -87,12 +95,24 @@ public:
     }
     ~UserNetImpl() override { stop(); }
 
-    void start(std::function<void(const uint8_t*, size_t)> deliver) override {
-        if (thread_.joinable()) return;
+    std::vector<PortForward> start(std::function<void(const uint8_t*, size_t)> deliver,
+                                   const std::vector<PortForward>& forwards) override {
+        if (thread_.joinable()) return {};
         deliver_ = std::move(deliver);
         quit_ = false;
         create_slirp();
+        std::vector<PortForward> failed;
+        std::vector<uint16_t> open;
+        for (PortForward f : forwards) {
+            // Bound to 127.0.0.1, so other machines cannot connect.
+            if (slirp_add_hostfwd(slirp_, 0, address(INADDR_LOOPBACK), f.host, address(net::kGuest), f.guest))
+                failed.push_back(f);
+            else
+                open.push_back(f.guest);
+        }
+        firewall_.set_forwarded(std::move(open));
         thread_ = std::thread([this] { run(); });
+        return failed;
     }
 
     void stop() override {
