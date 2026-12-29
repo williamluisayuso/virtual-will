@@ -12,6 +12,7 @@
 #include "vw/hypervisor.h"
 #include "vw/io.h"
 #include "vw/layout.h"
+#include "vw/net.h"
 #include "vw/platform.h"
 
 namespace {
@@ -40,17 +41,25 @@ int run_vm(const vw::Config& cfg) {
     if (!cfg.disk.empty())
         disk = VirtioBlk::create(mem, *ioapic, cfg.disk, cfg.disk_read_only);
 
+    std::unique_ptr<UserNet> net;
+    std::unique_ptr<VirtioNet> card;
+    if (cfg.net) {
+        net = UserNet::create();
+        card = VirtioNet::create(mem, *ioapic, *net);
+    }
+
     CpuEntry entry;
     if (!cfg.kernel.empty()) {
         std::string cmdline = cfg.cmdline;
-        // There is no PCI bus, so Linux learns about the disk from its command line.
-        if (disk) {
+        // There is no PCI bus, so Linux learns about these from its command line.
+        auto add_device = [&](uint64_t base, unsigned gsi) {
             char dev[64];
             std::snprintf(dev, sizeof dev, " virtio_mmio.device=4K@0x%llx:%u",
-                          static_cast<unsigned long long>(layout::kVirtioBlkBase),
-                          layout::kGsiVirtio);
+                          static_cast<unsigned long long>(base), gsi);
             cmdline += dev;
-        }
+        };
+        if (disk) add_device(layout::kVirtioBlkBase, layout::kGsiVirtio);
+        if (card) add_device(layout::kVirtioNetBase, layout::kGsiVirtioNet);
         entry = load_linux(mem, cfg.kernel, cfg.initrd, cmdline);
     } else {
         entry = load_flat(mem, cfg.flat);
@@ -63,10 +72,17 @@ int run_vm(const vw::Config& cfg) {
     platform->attach(bus);
     serial->attach(bus);
     if (disk) disk->attach(bus);
+    if (card) card->attach(bus);
     hv->set_eoi_listener(ioapic.get());
     hv->set_entry(entry);
 
+    // Also stops the network if anything below throws: its thread uses the card.
+    struct NetStopper {
+        UserNet* net;
+        ~NetStopper() { if (net) net->stop(); }
+    } net_stopper{net.get()};
     platform->start();
+    if (net) net->start([&](const uint8_t* f, size_t len) { card->receive(f, len); });
     console->start_input(
         [&](const uint8_t* data, size_t len) { serial->receive(data, len); },
         [&] { hv->request_stop(0); });
@@ -76,6 +92,7 @@ int run_vm(const vw::Config& cfg) {
     // Silence every other thread before anything is torn down.
     console->stop_input();
     platform->stop();
+    if (net) net->stop();
     serial.reset();    // delivers pending output, so it must go before the console
     console.reset();   // restore the terminal before printing diagnostics
 

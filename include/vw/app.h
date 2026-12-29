@@ -17,6 +17,7 @@ struct Config {
     std::string cmdline = "console=ttyS0";  // --cmdline <text>, only with --kernel
     std::string disk;       // --disk <raw image>
     bool disk_read_only = false;            // --read-only, only with --disk
+    bool net = false;       // --net
     uint64_t ram_bytes = 256ull << 20;      // --memory <n>[M|G], bare n = MiB
 };
 

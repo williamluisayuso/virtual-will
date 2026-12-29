@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "check.h"
 #include "vw/bus.h"
@@ -935,6 +936,273 @@ void virtio_fuzz() {
     CHECK(ro.on_disk() == ro.content);
 }
 
+// ---------------------------------------------------------------- virtio-net
+
+constexpr unsigned kNetGsi = layout::kGsiVirtioNet;
+
+class FakeWire : public FrameSink {
+public:
+    void transmit(const uint8_t* f, size_t n) override {
+        std::lock_guard l(m_);
+        frames_.emplace_back(f, f + n);
+    }
+    std::vector<std::vector<uint8_t>> take() { std::lock_guard l(m_); return std::exchange(frames_, {}); }
+private:
+    std::mutex m_;
+    std::vector<std::vector<uint8_t>> frames_;
+};
+
+struct NetRig {
+    // Queue q has its rings at kRings + q * 0x8000 and buffers of 2 KiB from kBufs.
+    static constexpr uint64_t kRings = 0x10000, kBufs = 0x100000;
+    GuestMemory mem{kRam};
+    FakeIrq irq;
+    FakeWire wire;
+    Bus bus;
+    std::unique_ptr<VirtioNet> dev = VirtioNet::create(mem, irq, wire);
+    uint16_t idx[2]{};
+    uint32_t num = 64;
+
+    NetRig() { dev->attach(bus); }
+    static uint64_t ring(int q) { return kRings + unsigned(q) * 0x8000; }
+    uint32_t rd(uint64_t o) { return uint32_t(bus.mmio_read(layout::kVirtioNetBase + o, 4)); }
+    void wr(uint64_t o, uint32_t v) { bus.mmio_write(layout::kVirtioNetBase + o, 4, v); }
+    void init(uint32_t n = 64) {
+        num = n;
+        idx[0] = idx[1] = 0;
+        std::memset(mem.translate(kRings, 0x10000), 0, 0x10000);
+        wr(0x70, 0); wr(0x70, 3);
+        wr(0x24, 0); wr(0x20, 1u << 5);
+        wr(0x24, 1); wr(0x20, 1);
+        wr(0x70, 11);
+        for (int q : {0, 1}) {
+            wr(0x30, uint32_t(q)); wr(0x38, n);
+            wr(0x80, uint32_t(ring(q)));
+            wr(0x90, uint32_t(ring(q) + 0x2000));
+            wr(0xA0, uint32_t(ring(q) + 0x4000));
+            wr(0x44, 1);
+        }
+        wr(0x70, 15);
+        CHECK(rd(0x70) == 15);
+        irq.take(kNetGsi);
+    }
+    void desc(int q, unsigned i, uint64_t a, uint32_t len, unsigned flags = 0, unsigned next = 0) {
+        mem.store(ring(q) + 16 * i, D{a, len, uint16_t(flags), uint16_t(next)});
+    }
+    void push(int q, unsigned head) {
+        mem.store(ring(q) + 0x2004 + 2 * (idx[q] % num), uint16_t(head));
+        mem.store(ring(q) + 0x2002, ++idx[q]);
+    }
+    void kick(int q) { wr(0x50, uint32_t(q)); }
+    uint16_t used(int q) { uint16_t v = 0; mem.load(ring(q) + 0x4002, v); return v; }
+    uint32_t used_len(int q, unsigned i) { uint32_t v = 0; mem.load(ring(q) + 0x4008 + 8 * (i % num), v); return v; }
+    void ack() { wr(0x64, rd(0x60)); }
+    bool broken() { return rd(0x70) & 0x40; }
+    void give_rx(unsigned i, uint32_t len = 2048) {
+        desc(0, i, kBufs + 2048 * i, len, WRITE);
+        push(0, i);
+    }
+    void send(const std::vector<uint8_t>& f) {
+        const uint64_t at = kBufs + 0x80000;
+        std::memset(mem.translate(at, 12), 0, 12);
+        mem.write(at + 12, f.data(), f.size());
+        desc(1, 0, at, uint32_t(12 + f.size()));
+        push(1, 0);
+        kick(1);
+    }
+};
+
+std::vector<uint8_t> make_frame(size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> f(n);
+    for (auto& b : f) b = uint8_t(rng());
+    return f;
+}
+
+void net_identity() {
+    NetRig r;
+    CHECK(r.rd(0) == 0x74726976 && r.rd(4) == 2 && r.rd(8) == 1);
+    r.wr(0x14, 0);
+    CHECK(r.rd(0x10) == 1u << 5);
+    r.wr(0x14, 1);
+    CHECK(r.rd(0x10) == 1);
+    CHECK((r.rd(0x100) & 3) == 2);                      // unicast, locally administered
+    for (uint32_t q : {0u, 1u, 2u}) {
+        r.wr(0x30, q);
+        CHECK(r.rd(0x34) == (q < 2 ? 256u : 0u));
+    }
+}
+
+void net_transmit() {
+    NetRig r;
+    r.init();
+    for (size_t n : {14, 60, 1514}) {
+        auto f = make_frame(n, unsigned(n));
+        r.send(f);
+        auto got = r.wire.take();
+        CHECK(got.size() == 1 && got[0] == f);
+        CHECK(r.irq.take(kNetGsi) == 1);
+        r.ack();
+    }
+    for (size_t n : {0, 13, 1515, 1900}) {              // impossible frames: completed, not sent
+        const uint16_t before = r.used(1);
+        r.send(make_frame(n, 1));
+        CHECK(r.wire.take().empty() && r.used(1) == uint16_t(before + 1) && !r.broken());
+    }
+    // Header and frame split across odd boundaries.
+    auto f = make_frame(200, 5);
+    const uint64_t a = NetRig::kBufs;
+    std::memset(r.mem.translate(a, 12), 0, 12);
+    r.mem.write(a + 12, f.data(), 3);
+    r.mem.write(a + 0x1000, f.data() + 3, 197);
+    r.desc(1, 0, a, 7, NEXT, 1);
+    r.desc(1, 1, a + 7, 8, NEXT, 2);
+    r.desc(1, 2, a + 0x1000, 197);
+    r.push(1, 0);
+    r.kick(1);
+    auto got = r.wire.take();
+    CHECK(got.size() == 1 && got[0] == f);
+    // Outside RAM: dropped, not sent.
+    r.desc(1, 0, kRam - 20, 100);
+    r.push(1, 0);
+    r.kick(1);
+    CHECK(r.wire.take().empty() && !r.broken());
+}
+
+void net_receive() {
+    NetRig r;
+    auto f = make_frame(1514, 3);
+    r.dev->receive(f.data(), f.size());                 // driver not ready: dropped
+    r.init();
+    r.give_rx(0);
+    r.kick(0);
+    CHECK(r.used(0) == 0);
+    r.dev->receive(f.data(), f.size());
+    CHECK(r.used(0) == 1 && r.used_len(0, 0) == 1526 && r.irq.take(kNetGsi) == 1);
+    const uint8_t* p = r.mem.translate(NetRig::kBufs, 1526);
+    CHECK(p[0] == 0 && p[1] == 0 && p[10] == 1 && p[11] == 0 && !std::memcmp(p + 12, f.data(), 1514));
+    r.ack();
+    r.dev->receive(f.data(), 13);                       // impossible sizes
+    std::vector<uint8_t> big(1515);
+    r.dev->receive(big.data(), big.size());
+    // Frames wait, in order, until buffers arrive; the wait is bounded.
+    for (unsigned i = 0; i < 1100; ++i) {
+        auto g = make_frame(60, i);
+        r.dev->receive(g.data(), g.size());
+    }
+    CHECK(r.used(0) == 1);
+    unsigned got = 0;
+    for (unsigned round = 0; round < 40; ++round) {
+        for (unsigned i = 0; i < 32; ++i) r.give_rx(i);
+        r.kick(0);
+        while (got + 1 < r.used(0)) {
+            auto want = make_frame(60, got);
+            CHECK(!std::memcmp(r.mem.translate(NetRig::kBufs + 2048 * (got % 32) + 12, 60), want.data(), 60));
+            ++got;
+        }
+    }
+    CHECK(got == 1024);
+    // Buffers too small for the frame, or outside RAM, are the driver's fault.
+    r.init();
+    r.give_rx(0, 100);
+    r.dev->receive(f.data(), f.size());
+    CHECK(r.broken() && r.used(0) == 0);
+    r.init();
+    r.desc(0, 0, kRam - 100, 2048, WRITE);
+    r.push(0, 0);
+    r.dev->receive(f.data(), f.size());
+    CHECK(r.broken());
+    r.init();
+    CHECK(!r.broken());
+}
+
+void net_threads() {   // both directions at once, as with a real guest and network
+    NetRig r;
+    r.init(256);
+    constexpr unsigned kFrames = 20000;
+    std::atomic<bool> done{false};
+    std::thread network([&] {
+        for (unsigned i = 0; i < kFrames; ++i) {
+            uint8_t f[60] = {};
+            std::memcpy(f + 14, &i, 4);
+            r.dev->receive(f, sizeof f);
+            if (i % 64 == 0) std::this_thread::yield();
+        }
+        done = true;
+    });
+    for (unsigned i = 0; i < 128; ++i) r.give_rx(i);
+    unsigned seen = 0, sent = 0;
+    int64_t last = -1;
+    bool ordered = true;
+    auto drain = [&] {
+        while (uint16_t(seen) != r.used(0)) {
+            uint32_t v = 0, id = 0;
+            r.mem.load(NetRig::ring(0) + 0x4004 + 8 * (seen % 256), id);
+            r.mem.load(NetRig::kBufs + 2048 * id + 12 + 14, v);
+            ordered = ordered && v > last;
+            last = v;
+            r.give_rx(id);
+            ++seen;
+        }
+    };
+    while (!done) {
+        drain();
+        r.kick(0);
+        r.send(make_frame(60, sent++));
+        r.ack();
+    }
+    network.join();
+    for (int i = 0; i < 20; ++i) { r.kick(0); drain(); }
+    CHECK(ordered && seen > 100 && !r.broken() && !r.irq.bad());
+    CHECK(r.wire.take().size() == sent);
+}
+
+void net_fuzz() {
+    std::mt19937_64 rng(0xBADCAB1E);
+    NetRig r;
+    int broken = 0, sent = 0;
+    auto addr = [&]() -> uint64_t {
+        switch (rng() % 8) {
+        case 0: return rng();
+        case 1: return kRam - rng() % 2048;
+        case 2: return NetRig::kRings + rng() % 0x10000;   // the rings themselves
+        default: return NetRig::kBufs + rng() % 0x40000;
+        }
+    };
+    for (int i = 0; i < 20000; ++i) {
+        r.init(1u << (rng() % 9));
+        for (int k = 0; k < 6; ++k) {
+            const int q = int(rng() % 2);
+            const unsigned head = unsigned(rng() % r.num), parts = 1 + unsigned(rng() % 4);
+            for (unsigned c = 0, at = head; c < parts; ++c) {
+                const unsigned next = rng() % 32 ? (at + 1) % r.num : unsigned(rng());
+                unsigned flags = (c + 1 < parts ? NEXT : 0) | (q == 0 ? WRITE : 0);
+                if (rng() % 32 == 0) flags = unsigned(rng());
+                r.desc(q, at, addr(), rng() % 8 ? uint32_t(rng() % 2048) : uint32_t(rng()), flags, next);
+                at = next % r.num;
+            }
+            r.push(q, rng() % 32 ? head : unsigned(rng()));
+            if (rng() % 64 == 0) r.mem.store(NetRig::ring(q) + 0x2002, uint16_t(rng()));
+            r.kick(rng() % 16 ? q : int(rng()));
+            uint8_t f[1514] = {};
+            r.dev->receive(f, rng() % 1600 > 1514 ? 0 : rng() % 1515);
+        }
+        broken += r.broken();
+        for (auto& f : r.wire.take()) {
+            ++sent;
+            CHECK(f.size() >= 14 && f.size() <= 1514);
+        }
+        for (int k = 0; k < 4; ++k)
+            r.bus.mmio_write(layout::kVirtioNetBase + (rng() % 0x48) * 4, 1u << (rng() % 4), rng() % 2 ? rng() % 16 : rng());
+    }
+    CHECK(broken > 1000 && sent > 1000 && !r.irq.bad());
+    r.init();
+    auto f = make_frame(60, 9);
+    r.send(f);
+    auto got = r.wire.take();
+    CHECK(got.size() == 1 && got[0] == f);              // recovers after a reset
+}
+
 }  // namespace
 
 int main() {
@@ -951,6 +1219,8 @@ int main() {
         {"virtio_read_only", virtio_read_only}, {"virtio_open_errors", virtio_open_errors},
         {"virtio_bad_requests", virtio_bad_requests}, {"virtio_broken_rings", virtio_broken_rings},
         {"virtio_self_modifying", virtio_self_modifying}, {"virtio_fuzz", virtio_fuzz},
+        {"net_identity", net_identity}, {"net_transmit", net_transmit}, {"net_receive", net_receive},
+        {"net_threads", net_threads}, {"net_fuzz", net_fuzz},
     };
     for (auto& t : tests) {
         auto start = std::chrono::steady_clock::now();

@@ -65,14 +65,14 @@ Config parse_args(const std::vector<std::string>& args) {
         std::optional<std::string> inline_value;
         if (eq != std::string::npos) inline_value = arg.substr(eq + 1);
 
-        const bool is_flag = name == "--read-only" || is_help(name) || is_version(name);
+        const bool is_flag = name == "--read-only" || name == "--net" || is_help(name) || is_version(name);
         const bool takes_value = name == "--kernel" || name == "--flat" || name == "--initrd" ||
                                  name == "--cmdline" || name == "--disk" || name == "--memory";
         if (!is_flag && !takes_value) fail("unknown option " + quoted(name));
         if (is_flag && inline_value) fail(name + " does not take a value");
         if (!seen.insert(name).second) fail(name + " was given more than once");
         if (is_flag) {
-            cfg.disk_read_only = true;   // --read-only is the only flag left here
+            (name == "--net" ? cfg.net : cfg.disk_read_only) = true;   // no other flag gets here
             continue;
         }
 
@@ -119,6 +119,7 @@ Options:
   --cmdline <text>   kernel command line (with --kernel; default: console=ttyS0)
   --disk <file>      raw disk image, a multiple of 512 bytes
   --read-only        do not let the guest change the disk (with --disk)
+  --net              internet access; this PC and its local network stay blocked
   --memory <size>    guest RAM, such as 512M or 2G; 16M to 3G (default: 256M)
   -h, --help         show this help
   -V, --version      show the version
@@ -136,6 +137,6 @@ Keys:
 )";
 }
 
-std::string version_text() { return "Virtual Will 0.1.0"; }
+std::string version_text() { return "Virtual Will 0.2.0"; }
 
 }  // namespace vw

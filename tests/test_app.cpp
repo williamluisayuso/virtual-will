@@ -97,6 +97,10 @@ void test_bad_args() {
         }
     }
     CHECK(rejects({"--flat", "f", "--disk", "d", "--read-only", "--read-only"}, {"--read-only", "more than once"}));
+    CHECK(!parse_args({"--flat", "f"}).net && parse_args({"--flat", "f", "--net"}).net);
+    CHECK(!parse_args({"--flat", "f", "--net"}).disk_read_only);
+    CHECK(rejects({"--flat", "f", "--net", "--net"}, {"--net", "more than once"}));
+    CHECK(rejects({"--flat", "f", "--net=yes"}, {"--net", "does not take a value"}));
     CHECK(rejects({"--flat", "f", "--read-only=yes"}, {"--read-only", "does not take a value"}));
     CHECK(rejects({"--help=x"}, {"--help", "does not take a value"}));
     CHECK(rejects({"--flat", "f", "--initrd", "i"}, {"--initrd", "--kernel"}));
@@ -118,7 +122,7 @@ void test_help_and_version() {
                           "--memory", "--help", "--version", "Examples", "Ctrl+A X"})
         CHECK(help.find(s) != std::string::npos);
     CHECK(help.back() == '\n');
-    CHECK(version_text() == "Virtual Will 0.1.0");
+    CHECK(version_text() == "Virtual Will 0.2.0");
 }
 
 // ---- Input filters ----

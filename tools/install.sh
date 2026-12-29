@@ -18,6 +18,8 @@ add() { # add <root> <packages>
         --repositories-file /dev/null --repository /vw/apks "$@" || fail "installing $*"
 }
 
+. /vw/network.sh
+
 modprobe -a virtio_blk ext4 loop squashfs || fail "loading drivers"
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -b /dev/vda ] && break; sleep 1; done
 [ -b /dev/vda ] || fail "no disk"
@@ -66,6 +68,7 @@ enable() { # enable <runlevel> <services>
 enable sysinit devfs dmesg mdev hwdrivers
 enable boot modules hwclock sysctl hostname bootmisc syslog
 enable shutdown mount-ro killprocs savecache
+grep -qw vw_no_network /proc/cmdline || setup_network /mnt || fail "writing the network settings"
 
 sync
 umount /mnt || fail "unmounting the disk"

@@ -9,6 +9,7 @@ inline constexpr uint64_t kMaxRam        = 3ull << 30;    // keeps RAM below MMI
 
 // MMIO
 inline constexpr uint64_t kVirtioBlkBase = 0xD0000000;    // one 4 KiB page
+inline constexpr uint64_t kVirtioNetBase = 0xD0001000;    // the next page
 inline constexpr uint64_t kVirtioSize    = 0x1000;
 inline constexpr uint64_t kIoApicBase    = 0xFEC00000;
 inline constexpr uint64_t kIoApicSize    = 0x1000;
@@ -18,6 +19,7 @@ inline constexpr uint64_t kLocalApicBase = 0xFEE00000;    // emulated by Windows
 inline constexpr unsigned kGsiPit    = 2;
 inline constexpr unsigned kGsiCom1   = 4;
 inline constexpr unsigned kGsiVirtio = 5;    // edge-triggered, active high
+inline constexpr unsigned kGsiVirtioNet = 6; // likewise
 inline constexpr unsigned kGsiRtc    = 8;
 inline constexpr unsigned kGsiSci    = 9;    // level-triggered, active high
 inline constexpr unsigned kIoApicPins = 24;

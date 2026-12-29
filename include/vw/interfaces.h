@@ -52,4 +52,12 @@ public:
     virtual void put(const uint8_t* data, size_t len) = 0;
 };
 
+// Ethernet frames sent by the guest. Implemented by the user-mode network.
+// Thread-safe, and must not call back into the network card.
+class FrameSink {
+public:
+    virtual ~FrameSink() = default;
+    virtual void transmit(const uint8_t* frame, size_t len) = 0;
+};
+
 }  // namespace vw

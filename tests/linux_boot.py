@@ -1,9 +1,9 @@
 """End-to-end test: boot Alpine Linux in Virtual Will and use it over the serial port.
 
-usage: python tests/linux_boot.py basic|disk|reboot|installed|repeat [count]
+usage: python tests/linux_boot.py basic|disk|reboot|installed|net|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
-import hashlib, os, re, shutil, subprocess, sys, tempfile, threading, time
+import hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ISO = os.path.join(ROOT, "images", "alpine-virt-3.25.1-x86_64.iso")
@@ -23,7 +23,7 @@ def remove(folder):
 
 
 class VM:
-    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False):
+    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False, net=False):
         root = " root=/dev/vda rootfstype=ext4" if installed else ""
         cmd = [os.path.join(ROOT, "bin", "virtual-will.exe"),
                "--kernel", os.path.join(BOOT, "vmlinuz-virt"),
@@ -32,6 +32,8 @@ class VM:
                "--cmdline", "console=ttyS0,115200 modules=loop,squashfs,virtio_blk" + root]
         if read_only:
             cmd.append("--read-only")
+        if net:
+            cmd.append("--net")
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         self.out, self.pos, self.cond, self.eof = "", 0, threading.Condition(), False
@@ -64,6 +66,9 @@ class VM:
     def login(self):
         self.expect(r"(localhost|virtual-will) login: ")
         self.send("root\n")
+        self.expect(PROMPT)
+        # Wide enough that the shell never wraps a command line we look for.
+        self.send("stty cols 1000\n")
         self.expect(PROMPT)
 
     def run(self, command, timeout=60):
@@ -215,6 +220,112 @@ def installed():
         remove(folder)
 
 
+def reachable(address, port):
+    try:
+        socket.create_connection((address, port), 2).close()
+        return True
+    except OSError:
+        return False
+
+
+def network():
+    """Internet works; this PC and its network do not; the upgrade keeps files. Needs internet."""
+    url = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/" + os.path.basename(ISO)
+    with open(ISO, "rb") as f:
+        want = hashlib.sha256(f.read()).hexdigest()
+    # Real targets, each proven reachable from Windows first: our own server on
+    # this PC, Windows file sharing on its LAN address, and the router.
+    server = socket.create_server(("127.0.0.1", 0))
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.connect(("192.0.2.1", 9))   # sends nothing; only picks the LAN address
+    lan = probe.getsockname()[0]
+    routes = subprocess.run(["route", "print", "-4", "0.0.0.0"], capture_output=True).stdout.decode("ascii", "replace")
+    router = re.search(r"0\.0\.0\.0\s+0\.0\.0\.0\s+([\d.]+)", routes)
+    targets = [("10.0.2.2", server.getsockname()[1]), ("127.0.0.1", server.getsockname()[1])]
+    candidates = [(lan, p) for p in (445, 135)] + ([(router[1], p) for p in (53, 80, 443)] if router else [])
+    found = [t for t in candidates if reachable(*t)]
+    print(f"local targets open from Windows: {len(found)} (this PC: {sum(t[0] == lan for t in found)})")
+    targets += found
+
+    folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
+    try:
+        image = os.path.join(folder, "linux.img")
+        tool = [sys.executable, os.path.join(ROOT, "tools", "install_linux.py"), "--output", image]
+        subprocess.run(tool + ["--size", "1", "--no-network"], check=True, stdout=subprocess.DEVNULL)
+        options = dict(disk=image, read_only=False, installed=True)
+
+        def ok(vm, command, timeout=60):
+            status, out = vm.run(command, timeout)
+            assert status == 0, f"{command}: {out}"
+            return out
+
+        def healthy(vm):
+            assert not vm.run("rc-status --crashed")[1]
+            bad = vm.run("dmesg | grep -iE 'virtio_net.*(error|fail)|call trace|nobody cared|netdev watchdog'")[1]
+            assert not bad, bad
+
+        def before(vm):
+            ok(vm, "echo mine > /root/note")
+            vm.finish("poweroff")
+
+        def online(vm):
+            assert ok(vm, "cat /root/note") == "mine", "the upgrade lost a file"
+            ok(vm, "ip -4 addr show eth0 | grep -q 10.0.2.15")
+            ok(vm, "apk update && apk add curl", 90)
+            print(ok(vm, "curl --version | head -1"))
+            t = time.monotonic()
+            got = ok(vm, f"curl -fsS {url} | sha256sum", 100).split()[0]
+            took = time.monotonic() - t
+            assert got == want, "a large download was damaged"
+            print(f"68 MiB download: correct, {os.path.getsize(ISO) * 8 / took / 1e6:.0f} Mbit/s")
+            ok(vm, "for i in $(seq 30); do curl -fsS -m 30 -o /dev/null https://dl-cdn.alpinelinux.org/alpine/MIRRORS.txt & p=\"$p $!\"; done; "
+                   "for x in $p; do wait $x || exit_bad=1; done; [ -z \"$exit_bad\" ]")
+            for address, port in targets:
+                t = time.monotonic()
+                status, _ = vm.run(f"nc -w 8 {address} {port} </dev/null")
+                assert status != 0, "the guest reached a local service"
+                # The guest's own 127.0.0.1 never leaves the VM; the rest is refused quickly.
+                assert time.monotonic() - t < 4, "refused too slowly"
+            server.settimeout(0.2)
+            try:
+                server.accept()
+                raise AssertionError("the guest reached this PC")
+            except TimeoutError:
+                pass
+            print(f"blocked: all {len(targets)} local targets")
+            # Lose the connection in the middle of a download, then resume it.
+            ok(vm, f"(curl -sS --limit-rate 4M -m 6 -o /root/iso {url}; true) & sleep 2; ip link set eth0 down; sleep 1; wait; "
+                   "ls -l /root/iso; rc-service networking restart >/dev/null 2>&1", 40)
+            ok(vm, f"curl -fsS -C - -o /root/iso {url}", 100)
+            assert ok(vm, "sha256sum < /root/iso").split()[0] == want, "resumed download is damaged"
+            healthy(vm)
+            # Shut down while data is still arriving.
+            vm.send(f"curl -s -o /dev/null {url} &\n")
+            time.sleep(0.5)
+            vm.finish("poweroff")
+
+        def offline(vm):
+            healthy(vm)
+            assert vm.run("ip link show eth0")[0] != 0
+            ok(vm, "ping -c 1 127.0.0.1 && curl --version")   # the package was kept
+            vm.finish("poweroff")
+
+        session(before, **options)
+        def digest(path):
+            with open(path, "rb") as f:
+                return hashlib.file_digest(f, "sha256").digest()
+
+        original = digest(image)
+        subprocess.run(tool + ["--enable-network"], check=True, stdout=subprocess.DEVNULL)
+        assert digest(os.path.join(folder, "linux-backup.img")) == original, "the backup differs"
+        session(online, net=True, **options)
+        session(offline, **options)
+        print("PASS net")
+    finally:
+        server.close()
+        remove(folder)
+
+
 if __name__ == "__main__":
     what = sys.argv[1]
     if what == "basic":
@@ -223,6 +334,8 @@ if __name__ == "__main__":
         disk()
     elif what == "installed":
         installed()
+    elif what == "net":
+        network()
     elif what == "reboot":
         session(lambda vm: vm.finish("reboot"))
         print("PASS reboot ends the VM cleanly")

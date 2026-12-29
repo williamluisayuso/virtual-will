@@ -8,3 +8,6 @@
 *.iso
 
 __pycache__/
+
+# Downloaded libraries (tools/get_libslirp.sh)
+/third_party/
