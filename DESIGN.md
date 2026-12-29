@@ -3,7 +3,7 @@
 A small type-2 hypervisor for Windows on x86-64. Windows Hypervisor Platform (WHP)
 runs guest code on the real CPU; Virtual Will supplies memory, devices, boot and UI.
 
-## Version 0.3 scope
+## Version 0.4 scope
 One vCPU, up to 3 GiB RAM, serial console, one virtio disk, one virtio network card
 with outgoing internet access and TCP ports forwarded from this PC, and two guest types: flat test images and Linux
 bzImage. Not in scope: graphics, connections from other computers, IPv6, USB, PCI, SMP,

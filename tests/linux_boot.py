@@ -23,7 +23,7 @@ def remove(folder):
 
 
 class VM:
-    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False, net=False, forwards=()):
+    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False, net=False, forwards=(), extra=()):
         root = " root=/dev/vda rootfstype=ext4" if installed else ""
         cmd = [os.environ.get("VW_EXE") or os.path.join(ROOT, "bin", "virtual-will.exe"),
                "--kernel", os.path.join(BOOT, "vmlinuz-virt"),
@@ -36,6 +36,7 @@ class VM:
             cmd.append("--net")
         for f in forwards:
             cmd += ["--forward", f]
+        cmd += extra
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         self.out, self.pos, self.cond, self.eof = "", 0, threading.Condition(), False
@@ -367,6 +368,66 @@ def network():
         remove(folder)
 
 
+def process_use(pid):
+    """(handles, threads, memory in MiB) of a process, from Windows."""
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          f"$p = Get-Process -Id {pid}; \"$($p.HandleCount) $($p.Threads.Count) $($p.PrivateMemorySize64)\""],
+                         capture_output=True, text=True, check=True).stdout.split()
+    return int(out[0]), int(out[1]), int(out[2]) >> 20
+
+
+def reboot():
+    """Reboots restart Linux in the same process, keep the disk, and leak nothing."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
+    try:
+        image = os.path.join(folder, "linux.img")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "install_linux.py"), "--size", "1",
+                        "--output", image], check=True, stdout=subprocess.DEVNULL)
+        rounds, use = 8, []
+
+        def ok(vm, command):
+            status, out = vm.run(command)
+            assert status == 0, f"{command}: {out}"
+            return out
+
+        def body(vm):
+            ids = set()
+            for i in range(rounds):
+                if i:
+                    # Every other time without a shutdown, like a reset button.
+                    vm.send("sync; reboot -f\n" if i % 2 else "reboot\n")
+                    vm.login()
+                    assert ok(vm, "cat /root/count") == str(i - 1), "the disk lost a change"
+                ids.add(ok(vm, "cat /proc/sys/kernel/random/boot_id"))
+                assert float(ok(vm, "cut -d' ' -f1 /proc/uptime")) < 30
+                assert abs(int(ok(vm, "date +%s")) - time.time()) <= 2, "the clock is wrong"
+                ok(vm, "ip -4 addr show eth0 | grep -q 10.0.2.15")
+                ok(vm, "ping -c 1 -W 3 10.0.2.2")
+                bad = vm.run(r"rc-status --crashed; dmesg | grep -iE 'ext4-fs error|i/o error|call trace|oops:|nobody cared'")[1]
+                assert not bad, bad
+                vm.send("echo page | nc -l -p 8080\n")
+                time.sleep(0.5)
+                with socket.create_connection(("127.0.0.1", port), 5) as s:
+                    s.shutdown(socket.SHUT_WR)
+                    assert s.recv(100) == b"page\n", "the forwarded port is dead after a reboot"
+                vm.expect(PROMPT)
+                ok(vm, f"echo {i} > /root/count")
+                use.append(process_use(vm.p.pid))
+            assert len(ids) == rounds, "Linux did not really restart"
+            vm.finish("poweroff")
+
+        session(body, disk=image, read_only=False, installed=True, net=True, forwards=(f"{port}:8080",))
+        print("handles, threads, MiB after each start:", *use)
+        assert use[-1][0] <= use[1][0] + 10 and use[-1][1] <= use[1][1] + 3 and use[-1][2] <= use[1][2] + 64, "a reboot leaks"
+
+        session(lambda vm: vm.finish("reboot"), disk=image, read_only=False, installed=True, extra=["--no-reboot"])
+        print(f"PASS reboot: {rounds} starts in one window")
+    finally:
+        remove(folder)
+
+
 if __name__ == "__main__":
     what = sys.argv[1]
     if what == "basic":
@@ -378,8 +439,7 @@ if __name__ == "__main__":
     elif what == "net":
         network()
     elif what == "reboot":
-        session(lambda vm: vm.finish("reboot"))
-        print("PASS reboot ends the VM cleanly")
+        reboot()
     elif what == "repeat":
         for _ in range(int(sys.argv[2])):
             session(lambda vm: vm.finish("poweroff"))

@@ -463,12 +463,28 @@ void test_stop_external(const char* what, std::initializer_list<int> loop) {
 }
 
 void test_stop_before_run() {
+    {   // Windows allows only one VM with memory per process, so one at a time.
+        Vm vm(Code{}.exit(1));
+        vm.hv->request_reset();
+        vm.hv->request_stop(6);
+        CHECK(vm.run("reset before run").kind == Kind::Reset);
+        CHECK(vm.exit_port.writes == 0);
+    }
     Vm vm(Code{}.exit(1));
     vm.hv->request_stop(-5);
     vm.hv->request_stop(6);
     CHECK(exited(vm.run("stop before run"), -5));    // the first call wins
     CHECK(vm.exit_port.writes == 0);                 // the guest never ran
     CHECK(exited(vm.run("run after stop"), -5));
+}
+
+void test_reset_from_thread() {
+    Code c;
+    c.op({0xEB, 0xFE});
+    Vm vm(c);
+    std::thread t([&] { std::this_thread::sleep_for(20ms); vm.hv->request_reset(); });
+    CHECK(vm.run("reset from a thread").kind == Kind::Reset);
+    t.join();
 }
 
 // Stops at many different moments around entry to the guest. A lost wake-up
@@ -675,6 +691,7 @@ int main() try {
     test_stop_external("stop while halted", {0xFB, 0xF4, 0xEB, 0xFD});
     test_stop_external("stop while halted, interrupts off", {0xF4, 0xEB, 0xFD});
     test_stop_before_run();
+    test_reset_from_thread();
     test_stop_race();
     test_stop_during_rep();
     test_fatal_exits();

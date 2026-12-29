@@ -107,7 +107,8 @@ public:
     void set_entry(const CpuEntry& e) override;
     RunResult run() override;
     void send(const ApicMessage& msg) override;
-    void request_stop(int exit_code) override;
+    void request_stop(int exit_code) override { stop(kStopFlag | static_cast<uint32_t>(exit_code)); }
+    void request_reset() override { stop(kResetFlag); }
 
 private:
     void create_partition();
@@ -117,8 +118,10 @@ private:
         check(api().WHvSetPartitionProperty(partition_.handle, code, &value, sizeof value), what);
     }
 
-    bool stopping() const { return stop_.load() & kStopFlag; }
+    void stop(uint64_t why);
+    bool stopping() const { return stop_.load() != 0; }
     RunResult stopped() const {
+        if (stop_.load() == kResetFlag) return {RunResult::Kind::Reset, 0, "reset"};
         return {RunResult::Kind::Stopped, static_cast<int>(static_cast<uint32_t>(stop_.load())),
                 "stopped"};
     }
@@ -156,7 +159,8 @@ private:
 
     // Stop request: flag in bit 32, exit code below. One atomic word makes
     // "first call wins" and "flag implies code" hold without a lock.
-    static constexpr uint64_t kStopFlag = 1ull << 32;
+    // stop_ holds why the VM stops: a flag, and with kStopFlag the exit code.
+    static constexpr uint64_t kStopFlag = 1ull << 32, kResetFlag = 1ull << 33;
     std::atomic<uint64_t> stop_{0};
 
     GuestMemory& mem_;
@@ -279,9 +283,9 @@ void HypervisorImpl::set_entry(const CpuEntry& e) {
     set_registers(names, values, n);
 }
 
-void HypervisorImpl::request_stop(int exit_code) {
+void HypervisorImpl::stop(uint64_t why) {
     uint64_t expected = 0;
-    stop_.compare_exchange_strong(expected, kStopFlag | static_cast<uint32_t>(exit_code));
+    stop_.compare_exchange_strong(expected, why);   // the first reason wins
     // Order matters: flag first, then cancel. WHP remembers a cancel issued while
     // the vCPU is not running and applies it to the next run call. So if run() has
     // already tested the flag but not yet entered the guest, entry returns at once.

@@ -35,7 +35,9 @@ struct FakeIrq : IrqLines {
 
 struct FakeControl : VmControl {
     std::vector<int> codes;
+    static constexpr int kReset = -1000;
     void request_stop(int c) override { codes.push_back(c); }
+    void request_reset() override { codes.push_back(kReset); }
     bool took(int code) {   // exactly one request with this code since last asked
         const bool ok = codes.size() == 1 && codes[0] == code;
         codes.clear();
@@ -708,7 +710,7 @@ void test_reset_ports() {
     CHECK(t.in(0x64) == 0xFF && t.in(0x60) == 0xFF);
     for (int v = 0; v < 256; ++v) {
         t.out(0x64, uint32_t(v));
-        CHECK(v == 0xFE ? t.ctl.took(0) : t.ctl.codes.empty());
+        CHECK(v == 0xFE ? t.ctl.took(FakeControl::kReset) : t.ctl.codes.empty());
         t.out(0x60, uint32_t(v));
         CHECK(t.ctl.codes.empty());
     }
@@ -716,10 +718,10 @@ void test_reset_ports() {
     t.out(0xCF9, 0x02);
     CHECK(t.ctl.codes.empty() && t.in(0xCF9) == 0x02);
     t.out(0xCF9, 0x06);
-    CHECK(t.ctl.took(0));
+    CHECK(t.ctl.took(FakeControl::kReset));
     CHECK(t.in(0xCF9) == 0x02);
     t.out(0xCF9, 0x0E);
-    CHECK(t.ctl.took(0));
+    CHECK(t.ctl.took(FakeControl::kReset));
     // PCI configuration probing is not a reset.
     t.bus.pio_write(0xCF8, 4, 0x80000600);
     CHECK(t.ctl.codes.empty());
@@ -753,7 +755,7 @@ void test_random_pio() {
     }
     const double dt = now_s() - t0;
     bool codes_ok = !t.ctl.codes.empty();
-    for (int c : t.ctl.codes) codes_ok &= c >= 0 && c <= 255;
+    for (int c : t.ctl.codes) codes_ok &= c == FakeControl::kReset || (c >= 0 && c <= 255);
     CHECK(codes_ok);
     CHECK(t.irq.rises <= dt * 4100 + 5);
     // Still working afterwards.

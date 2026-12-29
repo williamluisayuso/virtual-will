@@ -43,7 +43,8 @@ a permanent disk (needs Python, works offline) and start it:
     python tools\install_linux.py
     .\boot-linux.cmd
 
-Log in as `root` (no password; set one with `passwd`) and type `poweroff` to finish.
+Log in as `root` (no password; set one with `passwd`) and type `poweroff` to finish,
+or `reboot` to restart.
 Always finish that way: Ctrl+A X is like pulling the plug.
 
 Everything is stored in `images/linux-disk.img`. To back it up, copy that file while
@@ -74,8 +75,8 @@ Linux must listen on all addresses (`0.0.0.0`), not only on its own `127.0.0.1`.
 Very small servers can stall if 16 or more connections arrive at once.
 
 End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
-`installed`, `net`, `repeat 5`).
+`installed`, `net`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
 
 ## Status
-Version 0.3: one CPU, up to 3 GB of RAM, text console, one disk, internet. Tested on an AMD
-CPU only. A reboot from inside the guest ends the VM. See [DESIGN.md](DESIGN.md).
+Version 0.4: one CPU, up to 3 GB of RAM, text console, one disk, internet. Tested on an AMD
+CPU only. See [DESIGN.md](DESIGN.md).

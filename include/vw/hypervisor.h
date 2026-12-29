@@ -23,7 +23,7 @@ struct CpuEntry {
 };
 
 struct RunResult {
-    enum class Kind { Stopped, TripleFault, Error } kind = Kind::Error;
+    enum class Kind { Stopped, Reset, TripleFault, Error } kind = Kind::Error;
     int exit_code = 1;      // from request_stop when Stopped
     std::string detail;     // readable reason plus register dump on failure
 };

@@ -65,12 +65,11 @@ uint8_t ResetPorts::read8(uint16_t port) {
 }
 
 void ResetPorts::write8(uint16_t port, uint8_t v) {
-    // There is no reboot yet, so a reset ends the VM.
     if (port == 0x64) {
-        if (v == 0xFE) ctl_.request_stop(0);  // pulse the CPU reset line
+        if (v == 0xFE) ctl_.request_reset();  // pulse the CPU reset line
     } else if (port == 0xCF9) {
         cf9_ = v & 0x0A;                      // reset type; the trigger reads as 0
-        if (v & 0x04) ctl_.request_stop(0);
+        if (v & 0x04) ctl_.request_reset();
     } else if (port == layout::kDebugExit) {
         ctl_.request_stop(v);
     }

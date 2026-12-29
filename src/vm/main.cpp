@@ -29,7 +29,9 @@ std::string to_utf8(const wchar_t* w) {
     return s;
 }
 
-int run_vm(const vw::Config& cfg) {
+// One power-on, from a blank machine to a power-off, reset or crash. Building
+// everything anew means that nothing of the previous run can leak into the next.
+vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
     using namespace vw;
     // Declaration order matters: later objects hold references to earlier ones.
     GuestMemory mem(cfg.ram_bytes);
@@ -66,8 +68,7 @@ int run_vm(const vw::Config& cfg) {
     }
     write_acpi_tables(mem);
 
-    auto console = Console::create();
-    auto serial = Serial::create(*ioapic, *console);
+    auto serial = Serial::create(*ioapic, console);
     ioapic->attach(bus);
     platform->attach(bus);
     serial->attach(bus);
@@ -76,11 +77,15 @@ int run_vm(const vw::Config& cfg) {
     hv->set_eoi_listener(ioapic.get());
     hv->set_entry(entry);
 
-    // Also stops the network if anything below throws: its thread uses the card.
-    struct NetStopper {
+    // If anything below throws, stops the threads that use the objects above.
+    struct Stopper {
         UserNet* net;
-        ~NetStopper() { if (net) net->stop(); }
-    } net_stopper{net.get()};
+        Console& console;
+        ~Stopper() {
+            console.stop_input();
+            if (net) net->stop();
+        }
+    } stopper{net.get(), console};
     platform->start();
     if (net) {
         auto deliver = [&](const uint8_t* f, size_t len) { card->receive(f, len); };
@@ -88,21 +93,31 @@ int run_vm(const vw::Config& cfg) {
             std::fprintf(stderr, "warning: port %u is in use by another program or reserved, so it does not "
                                  "lead to the guest; try --forward <another port>:%u\r\n", f.host, f.guest);
     }
-    console->start_input(
+    console.start_input(
         [&](const uint8_t* data, size_t len) { serial->receive(data, len); },
         [&] { hv->request_stop(0); });
 
     RunResult result = hv->run();
 
     // Silence every other thread before anything is torn down.
-    console->stop_input();
+    console.stop_input();
     platform->stop();
     if (net) net->stop();
-    serial.reset();    // delivers pending output, so it must go before the console
+    return result;     // the serial port delivers its pending output as it goes
+}
+
+int run_vm(const vw::Config& cfg) {
+    using namespace vw;
+    // Kept across reboots, so that the terminal does not flicker.
+    auto console = Console::create();
+    RunResult result;
+    do result = run_once(cfg, *console);
+    while (result.kind == RunResult::Kind::Reset && !cfg.no_reboot);
     console.reset();   // restore the terminal before printing diagnostics
 
     switch (result.kind) {
         case RunResult::Kind::Stopped:
+        case RunResult::Kind::Reset:
             return result.exit_code;
         case RunResult::Kind::TripleFault:
             std::fprintf(stderr, "\nvirtual-will: the guest crashed (triple fault)\n%s\n",

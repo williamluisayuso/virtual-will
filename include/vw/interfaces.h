@@ -43,6 +43,7 @@ class VmControl {
 public:
     virtual ~VmControl() = default;
     virtual void request_stop(int exit_code) = 0;
+    virtual void request_reset() = 0;   // the guest asked for a restart
 };
 
 // Byte output from the guest's serial port. Implemented by the console.

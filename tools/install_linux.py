@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGES = os.path.join(ROOT, "images")
 ISO = os.path.join(IMAGES, "alpine-virt-3.25.1-x86_64.iso")
 BOOT = os.path.join(IMAGES, "alpine", "boot")
-VM = os.path.join(ROOT, "bin", "virtual-will.exe")
+VM = os.environ.get("VW_EXE") or os.path.join(ROOT, "bin", "virtual-will.exe")
 BSDTAR = os.path.join(os.environ["SystemRoot"], "System32", "tar.exe")   # reads ISO files
 
 
@@ -50,7 +50,7 @@ def run_helper(initrd, script, disk, options=""):
     try:
         vm = subprocess.run(
             [VM, "--kernel", os.path.join(BOOT, "vmlinuz-virt"), "--initrd", initrd,
-             "--disk", disk, "--memory", "1G",
+             "--disk", disk, "--memory", "1G", "--no-reboot",
              "--cmdline", f"console=ttyS0,115200 quiet panic=1 rdinit=/vw/{script} {options}".strip()],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         log = vm.stdout.decode("utf-8", "replace").replace("\r", "")
