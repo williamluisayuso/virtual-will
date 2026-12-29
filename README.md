@@ -33,16 +33,23 @@ wrong usage, or 125 if the VM itself fails or the guest crashes.
 With `--disk`, a guest can change the image file. Use a copy, or `--read-only`.
 
 ## Linux
-Alpine Linux 3.25.1 boots to a login prompt and a working shell:
+Alpine Linux 3.25.1 boots to a login prompt and a working shell. First get
+`alpine-virt-3.25.1-x86_64.iso` from alpinelinux.org, put it in `images`, and extract
+its `boot/vmlinuz-virt` and `boot/initramfs-virt` into `images/alpine`. Then create
+a permanent disk (needs Python, works offline) and start it:
 
+    python tools\install_linux.py
     .\boot-linux.cmd
 
-Log in as `root` (no password) and type `poweroff` to finish. Alpine runs from
-memory here, so files you create are lost at power-off. There is no network.
+Log in as `root` (no password; set one with `passwd`) and type `poweroff` to finish.
+Always finish that way: Ctrl+A X is like pulling the plug.
 
-The script needs `images/alpine-virt-3.25.1-x86_64.iso` from alpinelinux.org, with
-`boot/vmlinuz-virt` and `boot/initramfs-virt` extracted into `images/alpine`.
-End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`, `repeat 5`).
+Everything is stored in `images/linux-disk.img`. To back it up, copy that file while
+the VM is off. It can grow to 4 GB; choose another size with `--size`. There is no
+network yet. `.\boot-linux.cmd live` starts a temporary system that forgets everything.
+
+End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
+`installed`, `repeat 5`).
 
 ## Status
 Version 0.1: one CPU, up to 3 GB of RAM, text console, one disk. Tested on an AMD

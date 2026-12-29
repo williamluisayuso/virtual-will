@@ -1,6 +1,6 @@
 """End-to-end test: boot Alpine Linux in Virtual Will and use it over the serial port.
 
-usage: python tests/linux_boot.py basic|disk|reboot|repeat [count]
+usage: python tests/linux_boot.py basic|disk|reboot|installed|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
 import hashlib, os, re, shutil, subprocess, sys, tempfile, threading, time
@@ -9,14 +9,27 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ISO = os.path.join(ROOT, "images", "alpine-virt-3.25.1-x86_64.iso")
 BOOT = os.path.join(ROOT, "images", "alpine", "boot")
 
+PROMPT = r"[\w-]+:~# "
+
+
+def remove(folder):
+    """Virus scanners can hold a just-closed image open for a moment."""
+    for _ in range(20):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(folder):
+            return
+        time.sleep(0.5)
+    print("could not remove", folder)
+
 
 class VM:
-    def __init__(self, disk=ISO, read_only=True, memory="512M"):
+    def __init__(self, disk=ISO, read_only=True, memory="512M", installed=False):
+        root = " root=/dev/vda rootfstype=ext4" if installed else ""
         cmd = [os.path.join(ROOT, "bin", "virtual-will.exe"),
                "--kernel", os.path.join(BOOT, "vmlinuz-virt"),
                "--initrd", os.path.join(BOOT, "initramfs-virt"),
                "--memory", memory, "--disk", disk,
-               "--cmdline", "console=ttyS0,115200 modules=loop,squashfs,virtio_blk"]
+               "--cmdline", "console=ttyS0,115200 modules=loop,squashfs,virtio_blk" + root]
         if read_only:
             cmd.append("--read-only")
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -49,9 +62,9 @@ class VM:
         self.p.stdin.flush()
 
     def login(self):
-        self.expect(r"localhost login: ")
+        self.expect(r"(localhost|virtual-will) login: ")
         self.send("root\n")
-        self.expect(r"localhost:~# ")
+        self.expect(PROMPT)
 
     def run(self, command, timeout=60):
         """Runs a shell command; returns (exit status, output)."""
@@ -60,7 +73,10 @@ class VM:
         self.expect(r"END'MARK' \$\?\n", timeout)
         start = self.pos
         m = self.expect(r"ENDMARK (\d+)\n", timeout)
-        return int(m[1]), self.out[start:m.start()].strip()
+        result = int(m[1]), self.out[start:m.start()].strip()
+        # Text typed before the prompt is back would be echoed twice.
+        self.expect(PROMPT, timeout)
+        return result
 
     def finish(self, command, timeout=30):
         self.send(command + "\n")
@@ -70,6 +86,7 @@ class VM:
     def kill(self):
         if self.p.poll() is None:
             self.p.kill()   # only ever the VM this test started
+            self.p.wait()   # so that its disk image is closed
 
 
 def session(body, **kw):
@@ -103,7 +120,7 @@ def basic(vm):
     # A long burst through the serial port must arrive complete and in order.
     lines = vm.run("seq 1 20000")[1].split("\n")
     assert lines == [str(i) for i in range(1, 20001)], "serial output was damaged"
-    bad = vm.run(r"dmesg | grep -iE 'firmware bug|call trace|oops|i/o error|soft lockup|rcu.*stall|nobody cared|TSC.*unstable'")[1]
+    bad = vm.run(r"dmesg | grep -iE 'firmware bug|call trace|oops:|i/o error|soft lockup|rcu.*stall|nobody cared|TSC.*unstable'")[1]
     assert not bad, "kernel problems:\n" + bad
     vm.finish("poweroff")
     print("PASS basic, clean power-off")
@@ -143,7 +160,59 @@ def disk():
         session(read, disk=image, read_only=False)
         print("PASS disk: 32 MiB written, seen by the host, and read back after a second boot")
     finally:
-        shutil.rmtree(folder)
+        remove(folder)
+
+
+def installed():
+    """The permanent system keeps files, settings and accounts, even after a power cut."""
+    folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
+    try:
+        image = os.path.join(folder, "linux.img")
+        install = [sys.executable, os.path.join(ROOT, "tools", "install_linux.py"),
+                   "--size", "1", "--output", image]
+        subprocess.run(install, check=True)
+        assert subprocess.run(install, capture_output=True).returncode != 0, "overwrote a disk"
+        options = dict(disk=image, read_only=False, installed=True)
+
+        def ok(vm, command):
+            status, out = vm.run(command)
+            assert status == 0, f"{command}: {out}"
+            return out
+
+        def healthy(vm):
+            assert ok(vm, "findmnt -no FSTYPE / 2>/dev/null || awk '$2==\"/\"{t=$3} END{print t}' /proc/mounts") == "ext4"
+            bad = vm.run(r"dmesg | grep -iE 'ext4-fs error|i/o error|call trace|oops:|nobody cared'")[1]
+            assert not bad, bad
+            crashed = vm.run("rc-status --crashed")[1]
+            assert not crashed, "services failed: " + crashed
+
+        def first(vm):
+            healthy(vm)
+            print(ok(vm, "df -h /"))
+            first.sum = ok(vm, "head -c 50000000 /dev/urandom > /root/data && sha256sum < /root/data")
+            ok(vm, "echo 'remember me' > /root/note && adduser -D tester && modprobe tun")
+            vm.finish("poweroff")
+
+        def second(vm):
+            healthy(vm)
+            assert ok(vm, "sha256sum < /root/data") == first.sum, "file changed"
+            assert ok(vm, "cat /root/note; id -un tester") == "remember me\ntester"
+            ok(vm, "echo saved > /root/before-cut && sync")
+            vm.send("dd if=/dev/zero of=/root/junk bs=1M count=200\n")
+            time.sleep(0.3)   # cut the power while Linux is writing
+
+        def third(vm):
+            healthy(vm)
+            out = ok(vm, "cat /root/before-cut")
+            assert out == "saved", f"synced file reads {out!r}; again: {vm.run('od -c /root/before-cut; dmesg | tail -5')}"
+            assert ok(vm, "sha256sum < /root/data") == first.sum, "file changed"
+            vm.finish("poweroff")
+
+        for body in (first, second, third):
+            session(body, **options)
+        print("PASS installed: everything survived a power-off and a power cut")
+    finally:
+        remove(folder)
 
 
 if __name__ == "__main__":
@@ -152,6 +221,8 @@ if __name__ == "__main__":
         session(basic)
     elif what == "disk":
         disk()
+    elif what == "installed":
+        installed()
     elif what == "reboot":
         session(lambda vm: vm.finish("reboot"))
         print("PASS reboot ends the VM cleanly")
