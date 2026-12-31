@@ -82,7 +82,7 @@ Config parse_args(const std::vector<std::string>& args) {
         std::optional<std::string> inline_value;
         if (eq != std::string::npos) inline_value = arg.substr(eq + 1);
 
-        const bool is_flag = name == "--read-only" || name == "--net" || name == "--no-reboot" ||
+        const bool is_flag = name == "--read-only" || name == "--net" || name == "--no-reboot" || name == "--display" ||
                              is_help(name) || is_version(name);
         const bool takes_value = name == "--kernel" || name == "--flat" || name == "--initrd" ||
                                  name == "--cmdline" || name == "--disk" || name == "--memory" ||
@@ -91,7 +91,9 @@ Config parse_args(const std::vector<std::string>& args) {
         if (is_flag && inline_value) fail(name + " does not take a value");
         if (!seen.insert(name).second && name != "--forward") fail(name + " was given more than once");
         if (is_flag) {
-            (name == "--net" ? cfg.net : name == "--no-reboot" ? cfg.no_reboot : cfg.disk_read_only) = true;   // no other flag gets here
+            bool& flag = name == "--net" ? cfg.net : name == "--no-reboot" ? cfg.no_reboot
+                       : name == "--display" ? cfg.display : cfg.disk_read_only;   // no other flag gets here
+            flag = true;
             continue;
         }
 
@@ -151,6 +153,7 @@ Options:
                      the guest; 8080:80 uses different ports; can be repeated
                      (with --net; other computers cannot connect)
   --memory <size>    guest RAM, such as 512M or 2G; 16M to 3G (default: 256M)
+  --display          a screen, keyboard and mouse in a window
   --no-reboot        close when the guest reboots, instead of starting it again
   -h, --help         show this help
   -V, --version      show the version
@@ -168,6 +171,6 @@ Keys:
 )";
 }
 
-std::string version_text() { return "Virtual Will 0.4.0"; }
+std::string version_text() { return "Virtual Will 0.5.0"; }
 
 }  // namespace vw

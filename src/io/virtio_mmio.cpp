@@ -61,13 +61,17 @@ uint64_t VirtioMmio::read(uint64_t off, unsigned size) {
         unseen_ = 0;
         return int_status_;
     case kStatus: return status_;
-    case kConfigGeneration: return 0;    // the configuration never changes
+    case kConfigGeneration: return 0;    // it only changes in answer to a write
     default: return 0;
     }
 }
 
 void VirtioMmio::write(uint64_t off, unsigned size, uint64_t value) {
-    if (size != 4 || off % 4 || off >= kConfig) return;   // config is read-only
+    if (off >= kConfig) {
+        for (unsigned i = 0; i < size && i < 8; ++i) handler_.on_config_write(off - kConfig + i, uint8_t(value >> (8 * i)));
+        return;
+    }
+    if (size != 4 || off % 4) return;
     uint32_t v = uint32_t(value);
     switch (off) {
     case kDeviceFeaturesSel: device_sel_ = v; return;

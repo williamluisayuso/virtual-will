@@ -70,6 +70,7 @@ public:
     public:
         virtual void on_notify(unsigned queue) = 0;   // only while running()
         virtual void on_reset() {}
+        virtual void on_config_write(uint64_t /*off*/, uint8_t /*value*/) {}   // one byte
     protected:
         ~Handler() = default;
     };
@@ -77,7 +78,7 @@ public:
     struct Setup {
         uint32_t device_id;
         uint64_t features;
-        std::vector<uint8_t> config;   // device configuration space; never changes
+        std::vector<uint8_t> config;   // device configuration space
         unsigned queues;
         unsigned gsi;
     };
@@ -103,6 +104,9 @@ public:
     void interrupt(unsigned queue);   // after one or more complete() calls
     void fail();                      // DEVICE_NEEDS_RESET
 
+    // For on_config_write(), which may change what the driver reads next.
+    std::vector<uint8_t>& config() { return setup_.config; }
+
 private:
     struct Queue {
         uint32_t num = 0;
@@ -122,7 +126,7 @@ private:
     GuestMemory& mem_;
     IrqLines& irq_;
     Handler& handler_;
-    const Setup setup_;
+    Setup setup_;
     std::vector<Queue> queues_;
 
     uint32_t status_ = 0, device_sel_ = 0, driver_sel_ = 0, queue_sel_ = 0;

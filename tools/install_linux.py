@@ -1,12 +1,13 @@
-"""Create a permanent Alpine Linux disk for Virtual Will. Works offline.
+"""Create a permanent Alpine Linux disk for Virtual Will. Works offline, except --desktop.
 
 usage: python tools/install_linux.py [--size GB] [--output FILE]
+       python tools/install_linux.py --desktop           (downloads a graphical desktop)
        python tools/install_linux.py --enable-network    (for a disk made before 0.2)
 
 Needs bin/virtual-will.exe and the Alpine files in images/ (see README.md).
 Never overwrites an existing disk.
 """
-import argparse, os, subprocess, sys, tarfile, tempfile
+import argparse, ctypes, os, re, subprocess, sys, tempfile, threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGES = os.path.join(ROOT, "images")
@@ -45,17 +46,29 @@ def write_initrd(work, scripts, files=()):
     return path
 
 
-def run_helper(initrd, script, disk, options=""):
+def run_helper(initrd, script, disk, options="", net=False, timeout=300):
     """Boots a temporary VM that runs one of our scripts on the disk. Returns (ok, log)."""
+    vm = subprocess.Popen(
+        [VM, "--kernel", os.path.join(BOOT, "vmlinuz-virt"), "--initrd", initrd,
+         "--disk", disk, "--memory", "1G", "--no-reboot",
+         "--cmdline", f"console=ttyS0,115200 quiet panic=1 rdinit=/vw/{script} {options}".strip()]
+        + ["--net"] * net,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    timer = threading.Timer(timeout, vm.kill)
+    timer.start()
+    log = ""
     try:
-        vm = subprocess.run(
-            [VM, "--kernel", os.path.join(BOOT, "vmlinuz-virt"), "--initrd", initrd,
-             "--disk", disk, "--memory", "1G", "--no-reboot",
-             "--cmdline", f"console=ttyS0,115200 quiet panic=1 rdinit=/vw/{script} {options}".strip()],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-        log = vm.stdout.decode("utf-8", "replace").replace("\r", "")
-    except subprocess.TimeoutExpired as e:
-        log = (e.stdout or b"").decode("utf-8", "replace") + "\ntimed out"
+        for line in vm.stdout:
+            line = line.decode("utf-8", "replace").replace("\r", "")
+            log += line
+            if line.startswith("VW: "):
+                print(line[4:].strip(), flush=True)
+        vm.wait()
+    finally:
+        if not timer.is_alive():
+            log += "\ntimed out"
+        timer.cancel()
+        vm.kill()   # only if we were interrupted
     return "\nVW-INSTALL-OK\n" in "\n" + log, log[-4000:]
 
 
@@ -70,7 +83,29 @@ def make_sparse(path, size):
         f.write(b"\0")
 
 
-def install(output, size_gb, network):
+def windows_keyboard():
+    """The X11 name of the keyboard layout in use, or "us"."""
+    language = ctypes.windll.user32.GetKeyboardLayout(0) & 0xFFFF
+    exact = {0x0809: "gb", 0x0416: "br", 0x080A: "latam", 0x0807: "ch", 0x100C: "ch", 0x080C: "be", 0x0813: "be"}
+    primary = {0x07: "de", 0x0A: "es", 0x0C: "fr", 0x10: "it", 0x16: "pt", 0x13: "nl", 0x15: "pl", 0x1D: "se",
+               0x06: "dk", 0x14: "no", 0x0B: "fi", 0x03: "es"}
+    # Spanish in the Americas mostly uses the Latin American keyboard.
+    if language & 0x3FF == 0x0A and language not in (0x040A, 0x0C0A):
+        return "latam"
+    return exact.get(language) or primary.get(language & 0x3FF, "us")
+
+
+def windows_timezone():
+    """Such as Europe/Madrid, or UTC if Windows cannot say."""
+    try:
+        name, error = ctypes.create_unicode_buffer(128), ctypes.c_int(0)
+        ctypes.WinDLL("icu").ucal_getDefaultTimeZone(name, 128, ctypes.byref(error))
+        return name.value if error.value <= 0 and re.fullmatch(r"[A-Za-z0-9_+/-]+", name.value) else "UTC"
+    except OSError:
+        return "UTC"
+
+
+def install(output, size_gb, network, desktop):
     if os.path.exists(output):
         sys.exit(f"{output} already exists. Move or rename it first; it may hold your files.")
     partial = output + ".partial"
@@ -85,11 +120,16 @@ def install(output, size_gb, network):
         initrd = write_initrd(work, ["install.sh", "network.sh"], files)
         make_sparse(partial, size_gb << 30)
         ok, log = run_helper(initrd, "install.sh", partial, "" if network else "vw_no_network")
+        if ok and desktop:
+            initrd = write_initrd(work, ["desktop.sh"])
+            options = f"vw_keyboard={windows_keyboard()} vw_timezone={windows_timezone()}"
+            ok, log = run_helper(initrd, "desktop.sh", partial, options, net=True, timeout=1800)
         if not ok:
             os.remove(partial)
             sys.exit(log + "\nInstallation failed; nothing was changed.")
     os.rename(partial, output)   # fails rather than overwrites on Windows
-    print(f"Done: {output}\nStart it with boot-linux.cmd and log in as root.")
+    how = "boot-linux.cmd desktop" if desktop else "boot-linux.cmd and log in as root"
+    print(f"Done: {output}\nStart it with {how}.")
 
 
 def enable_network(disk):
@@ -121,21 +161,27 @@ def enable_network(disk):
 
 def main():
     p = argparse.ArgumentParser(description="Create a permanent Alpine Linux disk.")
-    p.add_argument("--size", type=int, default=4, help="disk size in GB, 1 to 64 (default 4)")
-    p.add_argument("--output", default=os.path.join(IMAGES, "linux-disk.img"), help="the disk file")
+    p.add_argument("--size", type=int, help="disk size in GB, 1 to 64 (default 4, or 16 with --desktop)")
+    p.add_argument("--output", help="the disk file (default images/linux-disk.img or images/desktop-disk.img)")
+    p.add_argument("--desktop", action="store_true",
+                   help="add the Xfce desktop and Firefox; downloads them from Alpine's servers")
     p.add_argument("--no-network", action="store_true", help="install without network settings")
     p.add_argument("--enable-network", action="store_true",
                    help="back up an existing disk and turn on networking in it")
     args = p.parse_args()
-    if not 1 <= args.size <= 64:
-        p.error("--size must be from 1 to 64")
+    if args.desktop and (args.no_network or args.enable_network):
+        p.error("--desktop cannot be combined with the network options")
+    size = args.size if args.size is not None else 16 if args.desktop else 4
+    if not (3 if args.desktop else 1) <= size <= 64:
+        p.error("--size must be from 1 to 64, and at least 3 with --desktop")
+    output = os.path.abspath(args.output or os.path.join(IMAGES, "desktop-disk.img" if args.desktop else "linux-disk.img"))
     for needed in (VM, ISO, os.path.join(BOOT, "vmlinuz-virt"), os.path.join(BOOT, "initramfs-virt")):
         if not os.path.exists(needed):
             sys.exit(f"missing: {needed}\nSee README.md for how to get it.")
     if args.enable_network:
-        enable_network(os.path.abspath(args.output))
+        enable_network(output)
     else:
-        install(os.path.abspath(args.output), args.size, not args.no_network)
+        install(output, size, not args.no_network, args.desktop)
 
 
 if __name__ == "__main__":

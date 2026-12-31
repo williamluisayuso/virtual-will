@@ -19,6 +19,7 @@ struct Config {
     bool disk_read_only = false;            // --read-only, only with --disk
     bool net = false;       // --net
     std::vector<PortForward> forwards;      // --forward <port>[:<guest port>], only with --net
+    bool display = false;   // --display
     bool no_reboot = false; // --no-reboot
     uint64_t ram_bytes = 256ull << 20;      // --memory <n>[M|G], bare n = MiB
 };
@@ -27,7 +28,7 @@ struct Config {
 // message fit to show the user. Enforces layout::kMinRam/kMaxRam.
 Config parse_args(const std::vector<std::string>& args);
 std::string help_text();
-std::string version_text();   // such as "Virtual Will 0.4.0"
+std::string version_text();   // such as "Virtual Will 0.5.0"
 
 // Host terminal. Raw VT mode when interactive; plain when redirected. The
 // destructor restores the terminal. Ctrl+A then X calls on_quit; Ctrl+A twice

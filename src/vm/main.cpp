@@ -14,6 +14,7 @@
 #include "vw/layout.h"
 #include "vw/net.h"
 #include "vw/platform.h"
+#include "vw/ui.h"
 
 namespace {
 
@@ -31,7 +32,7 @@ std::string to_utf8(const wchar_t* w) {
 
 // One power-on, from a blank machine to a power-off, reset or crash. Building
 // everything anew means that nothing of the previous run can leak into the next.
-vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
+vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* window) {
     using namespace vw;
     // Declaration order matters: later objects hold references to earlier ones.
     GuestMemory mem(cfg.ram_bytes);
@@ -50,6 +51,15 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
         card = VirtioNet::create(mem, *ioapic, *net);
     }
 
+    std::unique_ptr<VirtioGpu> gpu;
+    std::unique_ptr<VirtioInput> keyboard, tablet;
+    if (window) {
+        window->set_mode(0, 0);   // nothing of the previous run
+        gpu = VirtioGpu::create(mem, *ioapic, *window);
+        keyboard = VirtioInput::create(mem, *ioapic, VirtioInput::Kind::Keyboard);
+        tablet = VirtioInput::create(mem, *ioapic, VirtioInput::Kind::Tablet);
+    }
+
     CpuEntry entry;
     if (!cfg.kernel.empty()) {
         std::string cmdline = cfg.cmdline;
@@ -62,6 +72,11 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
         };
         if (disk) add_device(layout::kVirtioBlkBase, layout::kGsiVirtio);
         if (card) add_device(layout::kVirtioNetBase, layout::kGsiVirtioNet);
+        if (window) {
+            add_device(layout::kVirtioGpuBase, layout::kGsiVirtioGpu);
+            add_device(layout::kKeyboardBase, layout::kGsiKeyboard);
+            add_device(layout::kTabletBase, layout::kGsiTablet);
+        }
         entry = load_linux(mem, cfg.kernel, cfg.initrd, cmdline);
     } else {
         entry = load_flat(mem, cfg.flat);
@@ -74,6 +89,11 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
     serial->attach(bus);
     if (disk) disk->attach(bus);
     if (card) card->attach(bus);
+    if (window) {
+        gpu->attach(bus);
+        keyboard->attach(bus);
+        tablet->attach(bus);
+    }
     hv->set_eoi_listener(ioapic.get());
     hv->set_entry(entry);
 
@@ -81,11 +101,13 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
     struct Stopper {
         UserNet* net;
         Console& console;
+        Window* window;
         ~Stopper() {
             console.stop_input();
+            if (window) window->disconnect();
             if (net) net->stop();
         }
-    } stopper{net.get(), console};
+    } stopper{net.get(), console, window};
     platform->start();
     if (net) {
         auto deliver = [&](const uint8_t* f, size_t len) { card->receive(f, len); };
@@ -97,10 +119,16 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
         [&](const uint8_t* data, size_t len) { serial->receive(data, len); },
         [&] { hv->request_stop(0); });
 
+    if (window)
+        window->connect({[&](const InputEvent* e, size_t n) { keyboard->send(e, n); },
+                         [&](const InputEvent* e, size_t n) { tablet->send(e, n); },
+                         [&] { hv->request_stop(0); }});
+
     RunResult result = hv->run();
 
     // Silence every other thread before anything is torn down.
     console.stop_input();
+    if (window) window->disconnect();
     platform->stop();
     if (net) net->stop();
     return result;     // the serial port delivers its pending output as it goes
@@ -108,11 +136,13 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console) {
 
 int run_vm(const vw::Config& cfg) {
     using namespace vw;
-    // Kept across reboots, so that the terminal does not flicker.
+    // Kept across reboots, so that nothing flickers.
     auto console = Console::create();
+    auto window = cfg.display ? Window::create() : nullptr;
     RunResult result;
-    do result = run_once(cfg, *console);
+    do result = run_once(cfg, *console, window.get());
     while (result.kind == RunResult::Kind::Reset && !cfg.no_reboot);
+    window.reset();
     console.reset();   // restore the terminal before printing diagnostics
 
     switch (result.kind) {

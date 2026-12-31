@@ -1,5 +1,5 @@
 #pragma once
-// Serial port, virtio block device and virtio network card. Component: src/io.
+// Serial port and virtio disk, network card, screen, keyboard and tablet. Component: src/io.
 #include <memory>
 #include <string>
 #include "vw/bus.h"
@@ -31,6 +31,24 @@ public:
     virtual void attach(Bus& bus) = 0;
     // A frame for the guest. Thread-safe; dropped if the guest cannot take it.
     virtual void receive(const uint8_t* frame, size_t len) = 0;
+};
+
+class VirtioGpu : public MmioDevice {   // 2D only, at layout::kVirtioGpuBase
+public:
+    static std::unique_ptr<VirtioGpu> create(GuestMemory& mem, IrqLines& irq, Screen& screen);
+    virtual void attach(Bus& bus) = 0;
+};
+
+// The tablet is a mouse that reports absolute positions, so that the pointer can
+// move in and out of the window freely.
+class VirtioInput : public MmioDevice {
+public:
+    enum class Kind { Keyboard, Tablet };   // at layout::kKeyboardBase or kTabletBase
+    static std::unique_ptr<VirtioInput> create(GuestMemory& mem, IrqLines& irq, Kind kind);
+    virtual void attach(Bus& bus) = 0;
+    // Things that happened at the same moment. Thread-safe; dropped if the guest
+    // is not listening.
+    virtual void send(const InputEvent* events, size_t count) = 0;
 };
 
 }  // namespace vw

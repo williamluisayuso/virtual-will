@@ -10,6 +10,9 @@ inline constexpr uint64_t kMaxRam        = 3ull << 30;    // keeps RAM below MMI
 // MMIO
 inline constexpr uint64_t kVirtioBlkBase = 0xD0000000;    // one 4 KiB page
 inline constexpr uint64_t kVirtioNetBase = 0xD0001000;    // the next page
+inline constexpr uint64_t kVirtioGpuBase = 0xD0002000;
+inline constexpr uint64_t kKeyboardBase  = 0xD0003000;
+inline constexpr uint64_t kTabletBase    = 0xD0004000;
 inline constexpr uint64_t kVirtioSize    = 0x1000;
 inline constexpr uint64_t kIoApicBase    = 0xFEC00000;
 inline constexpr uint64_t kIoApicSize    = 0x1000;
@@ -20,10 +23,16 @@ inline constexpr unsigned kGsiPit    = 2;
 inline constexpr unsigned kGsiCom1   = 4;
 inline constexpr unsigned kGsiVirtio = 5;    // edge-triggered, active high
 inline constexpr unsigned kGsiVirtioNet = 6; // likewise
+inline constexpr unsigned kGsiVirtioGpu = 7;
+inline constexpr unsigned kGsiKeyboard = 10;
+inline constexpr unsigned kGsiTablet  = 11;
 inline constexpr unsigned kGsiRtc    = 8;
 inline constexpr unsigned kGsiSci    = 9;    // level-triggered, active high
 inline constexpr unsigned kIoApicPins = 24;
 inline constexpr uint8_t  kIoApicId   = 1;
+
+// Size of the virtual screen in pixels.
+inline constexpr uint32_t kScreenWidth = 1280, kScreenHeight = 800;
 
 // I/O ports
 inline constexpr uint16_t kCom1       = 0x3F8;

@@ -66,4 +66,24 @@ public:
     virtual void transmit(const uint8_t* frame, size_t len) = 0;
 };
 
+// The guest's screen. Implemented by the window. Thread-safe, and must not call
+// back into devices. Pixels are 0xAARRGGBB; the screen ignores alpha.
+class Screen {
+public:
+    virtual ~Screen() = default;
+    virtual void set_mode(uint32_t width, uint32_t height) = 0;   // 0, 0: switched off
+    // Copies a width x height block to (x, y). stride is in pixels. The caller
+    // guarantees that it lies inside the current mode.
+    virtual void update(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                        const uint32_t* pixels, size_t stride) = 0;
+    // 64 x 64 pixels with premultiplied alpha; null hides the pointer.
+    virtual void set_pointer(const uint32_t* pixels, uint32_t hot_x, uint32_t hot_y) = 0;
+};
+
+// One Linux input event (see evdev.h).
+struct InputEvent {
+    uint16_t type, code;
+    int32_t value;
+};
+
 }  // namespace vw

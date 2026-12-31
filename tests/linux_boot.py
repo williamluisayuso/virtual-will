@@ -1,6 +1,6 @@
 """End-to-end test: boot Alpine Linux in Virtual Will and use it over the serial port.
 
-usage: python tests/linux_boot.py basic|disk|reboot|installed|net|repeat [count]
+usage: python tests/linux_boot.py basic|disk|reboot|installed|net|window|desktop|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
 import concurrent.futures, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
@@ -428,6 +428,106 @@ def reboot():
         remove(folder)
 
 
+def window_test():
+    """The screen shows exactly what Linux drew; typing, rebooting and closing work."""
+    import window
+
+    def same_picture(vm, w):
+        # Linux's own copy of the screen, by way of a checksum of each 4th of it.
+        # The unused byte of every pixel is dropped on both sides.
+        time.sleep(1)
+        assert vm.run("[ $(cat /sys/class/graphics/fb0/stride) = 5120 ]")[0] == 0
+        width, height, data = w.grab(really=True)
+        assert (width, height) == (1280, 800)
+        part = len(data) // 4
+        for i in range(4):
+            got = bytearray(data[i * part:(i + 1) * part])
+            got[3::4] = bytes(part // 4)
+            want = vm.run(f"dd if=/tmp/fb bs={part} skip={i} count=1 2>/dev/null | sha256sum")[1].split()[0]
+            assert hashlib.sha256(got).hexdigest() == want, f"the window differs from the screen in quarter {i}"
+
+    def body(vm):
+        w = window.Window(vm.p.pid)
+        w.type("root\n")
+        time.sleep(1.5)
+        keys = "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 !@#%^&*()_+-=[]{};:,.<>/?|~`"
+        w.type(f"echo '{keys}' > /tmp/typed; clear\n")
+        time.sleep(2)
+        assert vm.run("cat /tmp/typed")[1] == keys, "typing went wrong: " + vm.run("cat /tmp/typed")[1]
+        # A picture with every byte value, written by Linux and compared here.
+        w.show(True)   # before drawing, so that only ordinary painting is seen
+        vm.run("echo 0 > /sys/class/graphics/fbcon/cursor_blink; chvt 2; sleep 1")
+        vm.run("for i in $(seq 0 255); do printf \"\\\\$(printf %03o $i)\\\\$(printf %03o $(((i * 7 + 3) % 256)))\\\\$(printf %03o $((255 - i)))\\\\000\"; done > /tmp/row; "
+               "while [ $(wc -c < /tmp/row) -lt 4096000 ]; do cat /tmp/row /tmp/row /tmp/row > /tmp/r2; mv /tmp/r2 /tmp/row; done; "
+               "head -c 4096000 /tmp/row > /tmp/fb; cat /tmp/fb > /dev/fb0")
+        same_picture(vm, w)
+        w.show(False)
+        handle = w.h
+        vm.send("reboot\n")
+        vm.login()
+        w = window.Window(vm.p.pid)
+        assert w.h == handle, "the window was replaced"
+        bad = vm.run(r"dmesg | grep -iE 'virtio_gpu.*error|response 0x12|call trace|nobody cared'")[1]
+        assert not bad, bad
+        # Linux that ignores the power key can be switched off by force.
+        vm.run("killall acpid; rc-service acpid stop")
+        w.close()
+        time.sleep(1)
+        assert "shutting down" in w.title() and vm.p.poll() is None
+        w.close()
+        window.answer(vm.p.pid, yes=False)
+        time.sleep(0.5)
+        assert vm.p.poll() is None
+        w.close()
+        window.answer(vm.p.pid, yes=True)
+        assert vm.p.wait(10) == 0
+
+    session(body, extra=["--display"])
+    print("PASS window: exact picture, typing, reboot and closing")
+
+
+def desktop():
+    """Installs the desktop from scratch and uses it. Needs internet; takes some minutes."""
+    import window
+    folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
+    try:
+        image = os.path.join(folder, "desktop.img")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "install_linux.py"), "--desktop",
+                        "--output", image], check=True)
+
+        def body(vm):
+            w = window.Window(vm.p.pid)
+            assert vm.run("for i in $(seq 60); do pgrep -x xfdesktop && break; sleep 0.5; done", 40)[1], "no desktop"
+            time.sleep(5)
+            crashed = vm.run("rc-status --crashed")[1]
+            assert not crashed, crashed
+            assert vm.run("su user -c 'doas id -un'")[1] == "root"
+            w.click(568, 776)   # the terminal in the dock
+            opened = vm.run("for i in $(seq 40); do pgrep -P $(pgrep -x xfce4-terminal || echo 0) && break; sleep 0.5; done", 40)[1]
+            time.sleep(2)
+            w.save(os.path.join(ROOT, "build", "tmp", "desktop-click.png"))
+            assert opened, "the click did not open a terminal; see build/tmp/desktop-click.png"
+            w.type("mkdir typed\n")
+            time.sleep(1)
+            w.save(os.path.join(ROOT, "build", "tmp", "desktop.png"))
+            assert vm.run("rmdir /home/user/typed")[0] == 0, "typing did not work; see build/tmp/desktop.png"
+            w.click(664, 776)   # Firefox in the dock
+            browser = vm.run("for i in $(seq 40); do pgrep -f firefox-esr && break; sleep 0.5; done", 40)[1]
+            time.sleep(8)
+            w.save(os.path.join(ROOT, "build", "tmp", "desktop-firefox.png"))
+            assert browser, "Firefox did not open; see build/tmp/desktop-firefox.png"
+            t = time.monotonic()
+            w.close()
+            assert vm.p.wait(40) == 0
+            print(f"closing the window: off after {time.monotonic() - t:.1f} s")
+
+        for _ in range(2):   # the second start finds a disk that was shut down properly
+            session(body, disk=image, read_only=False, installed=True, net=True, memory="2G", extra=["--display"])
+        print("PASS desktop")
+    finally:
+        remove(folder)
+
+
 if __name__ == "__main__":
     what = sys.argv[1]
     if what == "basic":
@@ -438,6 +538,10 @@ if __name__ == "__main__":
         installed()
     elif what == "net":
         network()
+    elif what == "window":
+        window_test()
+    elif what == "desktop":
+        desktop()
     elif what == "reboot":
         reboot()
     elif what == "repeat":

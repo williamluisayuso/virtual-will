@@ -74,9 +74,27 @@ on this PC, then the one in Linux. Repeat `--forward` for more ports. The server
 Linux must listen on all addresses (`0.0.0.0`), not only on its own `127.0.0.1`.
 Very small servers can stall if 16 or more connections arrive at once.
 
+### A graphical desktop
+The Xfce desktop with Firefox, in a window of its own. Create it once (it downloads
+packages from Alpine's servers and needs about 1.2 GB), then start it:
+
+    python tools\install_linux.py --desktop
+    .\boot-linux.cmd desktop
+
+It has its own disk, `images/desktop-disk.img`, so the text system stays as it is. It uses
+2 GB of memory; `--memory 1G` works for light use. The user is called `user`, without a
+password, and `doas` runs a command as root: `doas apk add gimp`.
+
+- Closing the window shuts Linux down, but programs do not ask about unsaved work first.
+  Closing it again offers to switch off by force.
+- The mouse moves in and out of the window freely. The window can be resized; the
+  picture is scaled.
+- The keyboard layout and time zone are copied from Windows during installation.
+- There is no 3D, sound or shared clipboard, and the processor draws everything.
+
 End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
-`installed`, `net`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
+`installed`, `net`, `window`, `desktop`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
 
 ## Status
-Version 0.4: one CPU, up to 3 GB of RAM, text console, one disk, internet. Tested on an AMD
+Version 0.5: one CPU, up to 3 GB of RAM, text console, screen, one disk, internet. Tested on an AMD
 CPU only. See [DESIGN.md](DESIGN.md).

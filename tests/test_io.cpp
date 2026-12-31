@@ -1203,6 +1203,321 @@ void net_fuzz() {
     CHECK(got.size() == 1 && got[0] == f);              // recovers after a reset
 }
 
+// ---------------------------------------------------------------- virtio-gpu and input
+
+struct FakeScreen : Screen {
+    uint32_t w = 0, h = 0, modes = 0, updates = 0;
+    std::vector<uint32_t> pixels, pointer;
+    uint32_t hot_x = 0, hot_y = 0;
+    bool bad = false;
+    void set_mode(uint32_t nw, uint32_t nh) override { ++modes; w = nw; h = nh; pixels.assign(size_t(w) * h, 0); }
+    void update(uint32_t x, uint32_t y, uint32_t cw, uint32_t ch, const uint32_t* p, size_t stride) override {
+        ++updates;
+        if (!cw || !ch || x > w || cw > w - x || y > h || ch > h - y) { bad = true; return; }
+        for (uint32_t r = 0; r < ch; ++r) std::memcpy(&pixels[size_t(y + r) * w + x], p + r * stride, cw * 4);
+    }
+    void set_pointer(const uint32_t* p, uint32_t x, uint32_t y) override {
+        if (p) pointer.assign(p, p + 4096); else pointer.clear();
+        hot_x = x; hot_y = y;
+        if (x > 63 || y > 63) bad = true;
+    }
+};
+
+// A driver for any virtio device with two queues.
+struct DevRig {
+    static constexpr uint64_t kRings = 0x10000, kReq = 0x30000, kResp = 0x40000, kPixels = 0x100000;
+    const uint64_t base;
+    const unsigned gsi;
+    GuestMemory mem{kRam};
+    FakeIrq irq;
+    Bus bus;
+    uint16_t idx[2]{};
+    uint32_t num = 64;
+
+    DevRig(uint64_t b, unsigned g) : base(b), gsi(g) {}
+    static uint64_t ring(int q) { return kRings + unsigned(q) * 0x8000; }
+    uint32_t rd(uint64_t o, unsigned size = 4) { return uint32_t(bus.mmio_read(base + o, size)); }
+    void wr(uint64_t o, uint32_t v, unsigned size = 4) { bus.mmio_write(base + o, size, v); }
+    void init(uint32_t n = 64) {
+        num = n;
+        idx[0] = idx[1] = 0;
+        std::memset(mem.translate(kRings, 0x10000), 0, 0x10000);
+        wr(0x70, 0); wr(0x70, 3);
+        wr(0x24, 1); wr(0x20, 1);
+        wr(0x70, 11);
+        for (int q : {0, 1}) {
+            wr(0x30, uint32_t(q)); wr(0x38, n);
+            wr(0x80, uint32_t(ring(q)));
+            wr(0x90, uint32_t(ring(q) + 0x2000));
+            wr(0xA0, uint32_t(ring(q) + 0x4000));
+            wr(0x44, 1);
+        }
+        wr(0x70, 15);
+        CHECK(rd(0x70) == 15);
+        irq.take(gsi);
+    }
+    void desc(int q, unsigned i, uint64_t a, uint32_t len, unsigned flags = 0, unsigned next = 0) {
+        mem.store(ring(q) + 16 * i, D{a, len, uint16_t(flags), uint16_t(next)});
+    }
+    void push(int q, unsigned head) {
+        mem.store(ring(q) + 0x2004 + 2 * (idx[q] % num), uint16_t(head));
+        mem.store(ring(q) + 0x2002, ++idx[q]);
+    }
+    void kick(int q) { wr(0x50, uint32_t(q)); }
+    uint16_t used(int q) { uint16_t v = 0; mem.load(ring(q) + 0x4002, v); return v; }
+    bool broken() { return rd(0x70) & 0x40; }
+};
+
+struct GpuRig : DevRig {
+    FakeScreen screen;
+    std::unique_ptr<VirtioGpu> dev = VirtioGpu::create(mem, irq, screen);
+    GpuRig() : DevRig(layout::kVirtioGpuBase, layout::kGsiVirtioGpu) { dev->attach(bus); init(); }
+
+    // Sends a command and returns the type of the answer.
+    uint32_t cmd(int q, uint32_t type, std::vector<uint32_t> body, uint32_t room = 512, uint32_t flags = 0) {
+        std::vector<uint32_t> c{type, flags, 0x89ABCDEF, 0x1234567, 7, 0};
+        c.insert(c.end(), body.begin(), body.end());
+        mem.write(kReq, c.data(), c.size() * 4);
+        std::memset(mem.translate(kResp, 512), 0xEE, 512);
+        desc(q, 0, kReq, uint32_t(c.size() * 4), NEXT, 1);
+        desc(q, 1, kResp, room, WRITE);
+        const uint16_t before = used(q);
+        push(q, 0);
+        kick(q);
+        CHECK(used(q) == uint16_t(before + 1));
+        uint32_t t = 0;
+        mem.load(kResp, t);
+        return t;
+    }
+    uint32_t create(uint32_t id, uint32_t w, uint32_t h, uint32_t format = 2) { return cmd(0, 0x101, {id, format, w, h}); }
+    uint32_t attach(uint32_t id, uint64_t gpa, uint32_t len) { return cmd(0, 0x106, {id, 1, uint32_t(gpa), 0, len, 0}); }
+    uint32_t transfer(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t off) {
+        return cmd(0, 0x105, {x, y, w, h, uint32_t(off), uint32_t(off >> 32), id, 0});
+    }
+    uint32_t flush(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { return cmd(0, 0x104, {x, y, w, h, id, 0}); }
+    uint32_t scanout(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t n = 0) { return cmd(0, 0x103, {x, y, w, h, n, id}); }
+};
+
+constexpr uint32_t kOk = 0x1100, kErrUnspec = 0x1200, kErrMem = 0x1201, kErrScan = 0x1202, kErrRes = 0x1203, kErrParam = 0x1205;
+
+void gpu_basics() {
+    GpuRig r;
+    CHECK(r.rd(8) == 16 && r.rd(0x108) == 1 && r.rd(0x10C) == 0);
+    CHECK(r.cmd(0, 0x100, {}) == 0x1101);
+    uint32_t info[12];
+    r.mem.read(DevRig::kResp + 24, info, sizeof info);
+    CHECK(info[2] == layout::kScreenWidth && info[3] == layout::kScreenHeight && info[4] == 1 && info[10] == 0);
+    // Fences come back, and only if asked for.
+    CHECK(r.cmd(0, 0x104, {0, 0, 0, 0, 9, 0}, 512, 1) == kErrRes);
+    uint32_t h[6];
+    r.mem.read(DevRig::kResp, h, sizeof h);
+    CHECK(h[1] == 1 && h[2] == 0x89ABCDEF && h[3] == 0x1234567 && h[4] == 7);
+    r.cmd(0, 0x100, {});
+    r.mem.read(DevRig::kResp, h, sizeof h);
+    CHECK(h[1] == 0 && h[2] == 0);
+    for (uint32_t t : {0u, 0x108u, 0x109u, 0x10Au, 0x200u, 0x207u, 0x300u, 0xFFFFFFFFu}) CHECK(r.cmd(0, t, {}) == kErrUnspec);
+    // An answer that does not fit, and a command that is cut short.
+    r.cmd(0, 0x100, {}, 23);
+    CHECK(!r.broken());
+    CHECK(r.cmd(0, 0x101, {1, 2, 4}) == kErrUnspec);
+}
+
+void gpu_picture() {
+    GpuRig r;
+    constexpr uint32_t W = 300, H = 200;
+    std::vector<uint32_t> image(W * H);
+    for (uint32_t i = 0; i < W * H; ++i) image[i] = i * 2654435761u;
+    r.mem.write(DevRig::kPixels, image.data(), image.size() * 4);
+    CHECK(r.create(1, W, H) == kOk && r.create(1, W, H) == kErrRes);
+    CHECK(r.transfer(1, 0, 0, W, H, 0) == kErrParam);              // no memory attached yet
+    // Backing in odd pieces, out of order in memory.
+    const uint32_t a = 40001, b = 7, c = W * H * 4 - a - b;
+    r.mem.write(0x200000, reinterpret_cast<uint8_t*>(image.data()) + a, b);
+    CHECK(r.cmd(0, 0x106, {1, 4, uint32_t(DevRig::kPixels), 0, a, 0, 0x200000, 0, b, 0, 0x5000, 0, 0, 0,
+                           uint32_t(DevRig::kPixels + a + b), 0, c, 0}) == kOk);
+    CHECK(r.attach(1, DevRig::kPixels, 4096) == kErrUnspec);       // already has some
+    CHECK(r.scanout(1, 0, 0, W, H) == kOk && r.screen.w == W && r.screen.h == H);
+    CHECK(r.transfer(1, 0, 0, W, H, 0) == kOk && r.flush(1, 0, 0, W, H) == kOk);
+    CHECK(r.screen.pixels == image);
+    // A part of the picture changes nothing else.
+    std::vector<uint32_t> want = image;
+    for (uint32_t y = 50; y < 60; ++y) for (uint32_t x = 11; x < 200; ++x) want[y * W + x] = 0x11223344;
+    r.mem.write(DevRig::kPixels, want.data(), a);                  // rows 50-59 reach into later pieces
+    r.mem.write(DevRig::kPixels + a + b, reinterpret_cast<uint8_t*>(want.data()) + a + b, c);
+    r.mem.write(0x200000, reinterpret_cast<uint8_t*>(want.data()) + a, b);
+    CHECK(r.transfer(1, 11, 50, 189, 10, (50 * W + 11) * 4) == kOk);
+    CHECK(r.screen.pixels == image);                               // not before the flush
+    CHECK(r.flush(1, 11, 50, 189, 10) == kOk && r.screen.pixels == want);
+    // Showing a corner only.
+    CHECK(r.scanout(1, 100, 60, 64, 32) == kOk && r.screen.w == 64 && r.screen.h == 32);
+    bool same = true;
+    for (uint32_t y = 0; y < 32; ++y) for (uint32_t x = 0; x < 64; ++x) same &= r.screen.pixels[y * 64 + x] == want[(y + 60) * W + x + 100];
+    CHECK(same);
+    CHECK(r.flush(1, 0, 0, W, H) == kOk && r.flush(1, 0, 0, 50, 50) == kOk && !r.screen.bad);
+    // Limits of every command.
+    CHECK(r.scanout(1, 0, 0, W + 1, H) == kErrParam && r.scanout(1, W, 0, 1, 1) == kErrParam && r.scanout(1, 0, 0, 0, 5) == kErrParam);
+    CHECK(r.scanout(1, 0xFFFFFFFF, 0, 2, 2) == kErrParam && r.scanout(1, 0, 0, 4, 4, 1) == kErrScan && r.scanout(5, 0, 0, 4, 4) == kErrRes);
+    CHECK(r.transfer(1, 0, 0, W, H, 1) == kErrParam && r.transfer(1, 0, 0, W, H, ~0ull) == kErrParam);
+    CHECK(r.transfer(1, 0, H - 1, W, 1, (W * H - W) * 4) == kOk && r.transfer(1, 0, H - 1, W, 2, 0) == kErrParam);
+    CHECK(r.flush(1, 1, 0, W, H) == kErrParam && r.flush(1, 0, 0xFFFFFFFF, 1, 1) == kErrParam);
+    CHECK(r.create(0, 4, 4) == kErrRes && r.create(2, 0, 4) == kErrParam && r.create(2, 4097, 1) == kErrParam && r.create(2, 4, 4, 67) == kErrParam);
+    CHECK(r.create(2, 16, 16) == kOk && r.attach(2, kRam - 100, 1024) == kErrParam && r.attach(2, 0xFFFFFFFF000, 1024) == kErrParam);
+    CHECK(r.cmd(0, 0x106, {2, 1000}) == kErrParam);
+    // Memory is bounded.
+    CHECK(r.create(3, 4096, 4096) == kOk && r.create(4, 4096, 4096) == kErrMem);
+    CHECK(r.cmd(0, 0x102, {3, 0}) == kOk && r.create(4, 4096, 4095) == kOk);
+    for (uint32_t i = 0; i < 1100; ++i) r.create(100 + i, 1, 1);
+    CHECK(r.create(5000, 1, 1) == kErrMem);
+    // Removing the picture that is shown switches the screen off; so does a reset.
+    CHECK(r.cmd(0, 0x102, {1, 0}) == kOk && r.screen.w == 0);
+    CHECK(r.scanout(2, 0, 0, 16, 16) == kOk && r.screen.w == 16);
+    r.init();
+    CHECK(r.screen.w == 0 && r.create(1, 4, 4) == kOk);
+    CHECK(!r.screen.bad);
+}
+
+void gpu_pointer() {
+    GpuRig r;
+    std::vector<uint32_t> p(4096);
+    for (uint32_t i = 0; i < 4096; ++i) p[i] = i * 7919;
+    r.mem.write(DevRig::kPixels, p.data(), 16384);
+    CHECK(r.create(1, 64, 64, 1) == kOk && r.attach(1, DevRig::kPixels, 16384) == kOk && r.transfer(1, 0, 0, 64, 64, 0) == kOk);
+    CHECK(r.cmd(1, 0x300, {0, 5, 5, 0, 1, 3, 4, 0}) == kOk && r.screen.pointer == p && r.screen.hot_x == 3 && r.screen.hot_y == 4);
+    CHECK(r.cmd(1, 0x300, {0, 5, 5, 0, 1, 64, 0xFFFFFFFF, 0}) == kOk && r.screen.hot_x == 63 && r.screen.hot_y == 63);
+    CHECK(r.cmd(1, 0x301, {0, 9, 9, 0, 0, 0, 0, 0}) == kOk && !r.screen.pointer.empty());
+    CHECK(r.create(2, 63, 64) == kOk && r.cmd(1, 0x300, {0, 0, 0, 0, 2, 0, 0, 0}) == kErrParam);
+    CHECK(r.cmd(1, 0x300, {0, 0, 0, 0, 0, 0, 0, 0}) == kOk && r.screen.pointer.empty());
+}
+
+void gpu_fuzz() {
+    std::mt19937_64 rng(0x6B0);
+    GpuRig r;
+    unsigned good = 0, failed = 0;
+    for (int i = 0; i < 300000; ++i) {
+        auto small = [&]() -> uint32_t { return rng() % 16 ? uint32_t(rng() % 70) : uint32_t(rng()); };
+        static constexpr uint32_t kTypes[] = {0x100, 0x101, 0x101, 0x102, 0x103, 0x103, 0x104, 0x104, 0x105, 0x105, 0x106, 0x106, 0x107, 0x300, 0x301};
+        const uint32_t type = rng() % 64 ? kTypes[rng() % std::size(kTypes)] : uint32_t(rng());
+        const uint32_t id = uint32_t(rng() % 6);
+        std::vector<uint32_t> b;
+        switch (type) {
+        case 0x101: b = {id, 1 + uint32_t(rng() % 2), rng() % 2 ? 64 : small(), rng() % 2 ? 64 : small()}; break;
+        case 0x103: b = {small() / 8, small() / 8, small(), small(), rng() % 32 == 0, id}; break;
+        case 0x104: b = {small() / 8, small() / 8, small(), small(), id, 0}; break;
+        case 0x105: b = {small() / 8, small() / 8, small(), small(), rng() % 4 ? 0 : uint32_t(rng() % 20000), rng() % 64 == 0, id, 0}; break;
+        case 0x106: {
+            const uint32_t n = uint32_t(rng() % 5);
+            b = {id, rng() % 32 ? n : uint32_t(rng())};
+            for (uint32_t k = 0; k < n; ++k)
+                b.insert(b.end(), {uint32_t(rng() % 16 ? rng() % kRam : rng()), rng() % 64 == 0, small() * 256, 0});
+            break;
+        }
+        default: b = {id, small(), small(), 0, id, small(), small(), 0};
+        }
+        if (rng() % 32 == 0) b.resize(rng() % (b.size() + 1));
+        const uint32_t t = r.cmd(type >= 0x300 && type < 0x400, type, b, rng() % 64 ? 512 : uint32_t(rng() % 30 + 1));
+        good += t == kOk;
+        if (rng() % 256 == 0) {   // broken rings
+            r.desc(0, 0, rng(), uint32_t(rng()), unsigned(rng() % 8), unsigned(rng()));
+            r.push(0, unsigned(rng() % 70));
+            r.kick(0);
+            failed += r.broken();
+            r.init(1u << (1 + rng() % 7));
+        }
+    }
+    CHECK(good > 50000 && failed > 100 && r.screen.updates > 1000 && !r.screen.bad && !r.irq.bad());
+    r.init();
+    CHECK(r.create(1, 4, 4) == kOk);
+}
+
+struct InputRig : DevRig {
+    std::unique_ptr<VirtioInput> dev;
+    explicit InputRig(VirtioInput::Kind k)
+        : DevRig(k == VirtioInput::Kind::Keyboard ? layout::kKeyboardBase : layout::kTabletBase,
+                 k == VirtioInput::Kind::Keyboard ? layout::kGsiKeyboard : layout::kGsiTablet),
+          dev(VirtioInput::create(mem, irq, k)) { dev->attach(bus); }
+    std::vector<uint8_t> config(uint32_t select, uint32_t sub) {
+        wr(0x100, select, 1);
+        wr(0x101, sub, 1);
+        std::vector<uint8_t> v(rd(0x102, 1));
+        for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t(rd(0x108 + i, 1));
+        return v;
+    }
+    void give(unsigned i, uint32_t len = 8) { desc(0, i, kPixels + 8 * i, len, WRITE); push(0, i); }
+    std::vector<InputEvent> take(uint16_t& seen) {
+        std::vector<InputEvent> out;
+        while (seen != used(0)) {
+            uint32_t id = 0;
+            mem.load(ring(0) + 0x4004 + 8 * (seen++ % num), id);
+            InputEvent e{};
+            mem.load(kPixels + 8 * id, e);
+            out.push_back(e);
+            give(id);
+        }
+        return out;
+    }
+};
+bool same(const std::vector<InputEvent>& a, std::vector<InputEvent> b) {
+    return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * 8);
+}
+
+void input_config() {
+    InputRig k(VirtioInput::Kind::Keyboard), t(VirtioInput::Kind::Tablet);
+    CHECK(k.rd(8) == 18 && t.rd(8) == 18);
+    auto name = k.config(1, 0);
+    CHECK(std::string(name.begin(), name.end()) == "Virtual Will Keyboard");
+    CHECK(k.config(3, 0).size() == 8 && k.config(0x11, 1).size() == 32 && k.config(0x11, 0x14).size() == 1);
+    CHECK(k.config(0x11, 3).empty() && k.config(0x12, 0).empty() && k.config(2, 0).empty() && k.config(0x10, 0).empty());
+    auto buttons = t.config(0x11, 1);
+    CHECK(buttons.size() == 35 && buttons[34] == 0x1F && buttons[0] == 0);
+    CHECK(t.config(0x11, 3) == std::vector<uint8_t>{3} && t.config(0x11, 2) == (std::vector<uint8_t>{0x40, 1}));
+    auto axis = t.config(0x12, 1);
+    CHECK(axis.size() == 20 && axis[4] == 0xFF && axis[5] == 0x7F && t.config(0x12, 2).empty());
+    for (unsigned s = 0; s < 256; ++s) for (unsigned u = 0; u < 256; u += 5) k.config(s, u), t.config(s, u);
+    k.wr(0x100, 0xFFFFFFFF); k.wr(0x1FC, 0xFFFFFFFF); k.wr(0xFFE, 0xFFFF, 2);   // odd writes
+    CHECK(k.rd(0x102, 1) == 0);
+}
+
+void input_events() {
+    InputRig r(VirtioInput::Kind::Tablet);
+    const InputEvent press{1, 0x110, 1}, x1{3, 0, 5}, y1{3, 1, 6}, x2{3, 0, 7}, y2{3, 1, 8}, syn{0, 0, 0};
+    r.dev->send(&press, 1);                       // nobody listens yet
+    r.init();
+    uint16_t seen = 0;
+    CHECK(r.take(seen).empty());
+    for (unsigned i = 0; i < 8; ++i) r.give(i);
+    r.dev->send(&press, 1);
+    CHECK(r.irq.take(r.gsi) == 1);
+    CHECK(same(r.take(seen), {press, syn}));
+    // Movements that wait are replaced by newer ones, but never cross a click.
+    r.init();
+    seen = 0;
+    const InputEvent a[] = {x1, y1}, b[] = {x2, y2};
+    r.dev->send(a, 2); r.dev->send(b, 2); r.dev->send(&press, 1); r.dev->send(a, 2); r.dev->send(b, 2);
+    for (unsigned i = 0; i < 32; ++i) r.give(i);
+    r.kick(0);
+    CHECK(same(r.take(seen), {x2, y2, syn, press, syn, x2, y2, syn}));
+    // A report that is half delivered stays whole.
+    r.init();
+    seen = 0;
+    r.give(0);
+    r.dev->send(a, 2); r.dev->send(b, 2);
+    std::vector<InputEvent> got;
+    for (int i = 0; i < 6; ++i) { auto g = r.take(seen); got.insert(got.end(), g.begin(), g.end()); r.kick(0); }
+    CHECK(same(got, {x1, y1, syn, x2, y2, syn}));
+    // Bounded when the guest hangs, and bad buffers fail the device.
+    r.init();
+    for (int i = 0; i < 100000; ++i) r.dev->send(&press, 1);
+    r.give(0, 4);
+    r.kick(0);
+    CHECK(r.broken());
+    r.init();
+    r.desc(1, 0, DevRig::kReq, 8);                // keyboard lights
+    r.push(1, 0);
+    r.kick(1);
+    CHECK(r.used(1) == 1 && !r.broken());
+    r.dev->send(nullptr, 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1221,6 +1536,8 @@ int main() {
         {"virtio_self_modifying", virtio_self_modifying}, {"virtio_fuzz", virtio_fuzz},
         {"net_identity", net_identity}, {"net_transmit", net_transmit}, {"net_receive", net_receive},
         {"net_threads", net_threads}, {"net_fuzz", net_fuzz},
+        {"gpu_basics", gpu_basics}, {"gpu_picture", gpu_picture}, {"gpu_pointer", gpu_pointer}, {"gpu_fuzz", gpu_fuzz},
+        {"input_config", input_config}, {"input_events", input_events},
     };
     for (auto& t : tests) {
         auto start = std::chrono::steady_clock::now();
