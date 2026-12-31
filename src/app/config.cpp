@@ -49,6 +49,12 @@ uint16_t parse_port(std::string_view digits, const std::string& all) {
     return uint16_t(n);
 }
 
+unsigned parse_cpus(const std::string& text) {
+    if (text.size() != 1 || text[0] < '1' || text[0] > char('0' + layout::kMaxCpus))
+        fail("--cpus: " + quoted(text) + " is not valid; use a number from 1 to " + std::to_string(layout::kMaxCpus));
+    return unsigned(text[0] - '0');
+}
+
 PortForward parse_forward(const std::string& text) {
     const size_t colon = text.find(':');
     const std::string_view all = text;
@@ -86,7 +92,7 @@ Config parse_args(const std::vector<std::string>& args) {
                              is_help(name) || is_version(name);
         const bool takes_value = name == "--kernel" || name == "--flat" || name == "--initrd" ||
                                  name == "--cmdline" || name == "--disk" || name == "--memory" ||
-                                 name == "--forward";
+                                 name == "--forward" || name == "--cpus";
         if (!is_flag && !takes_value) fail("unknown option " + quoted(name));
         if (is_flag && inline_value) fail(name + " does not take a value");
         if (!seen.insert(name).second && name != "--forward") fail(name + " was given more than once");
@@ -122,6 +128,7 @@ Config parse_args(const std::vector<std::string>& args) {
                     fail("--forward: port " + std::to_string(f.host) + " on this PC was given more than once");
             cfg.forwards.push_back(f);
         }
+        else if (name == "--cpus") cfg.cpus = parse_cpus(value);
         else cfg.ram_bytes = parse_memory(value);
     }
 
@@ -153,6 +160,7 @@ Options:
                      the guest; 8080:80 uses different ports; can be repeated
                      (with --net; other computers cannot connect)
   --memory <size>    guest RAM, such as 512M or 2G; 16M to 3G (default: 256M)
+  --cpus <n>         processor cores, 1 to 8 (default: 1)
   --display          a screen, keyboard and mouse in a window
   --no-reboot        close when the guest reboots, instead of starting it again
   -h, --help         show this help
@@ -171,6 +179,6 @@ Keys:
 )";
 }
 
-std::string version_text() { return "Virtual Will 0.5.0"; }
+std::string version_text() { return "Virtual Will 0.6.0"; }
 
 }  // namespace vw

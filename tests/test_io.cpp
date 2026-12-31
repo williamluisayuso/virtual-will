@@ -1203,6 +1203,42 @@ void net_fuzz() {
     CHECK(got.size() == 1 && got[0] == f);              // recovers after a reset
 }
 
+void virtio_threads() {   // several CPUs use the disk at once, as a real driver would
+    TempImage img(u8"vw_io_threads.img");
+    Rig r(img);
+    r.init(256);
+    std::mutex driver;   // Linux also guards its queue, but not the interrupt side
+    std::atomic<bool> stop{false}, good{true};
+    std::vector<std::thread> cpus;
+    for (int i = 0; i < 2; ++i)
+        cpus.emplace_back([&] {
+            while (!stop) {
+                r.ack();
+                if (r.rd(0x70) != 15 || r.rd(0x100) == 0) good = false;
+            }
+        });
+    for (unsigned t = 0; t < 3; ++t)
+        cpus.emplace_back([&, t] {
+            for (uint32_t i = 0; i < 4000; ++i) {
+                std::lock_guard lock(driver);
+                const uint64_t sector = t * 2 + i % 2, buf = Rig::kBuf + t * 0x1000;
+                const uint32_t v = t << 24 | i;
+                uint32_t back = 0;
+                r.mem.store(buf, v);
+                if (r.request(1, sector, 512, false, buf) != 0) good = false;
+                r.mem.store(buf, 0u);
+                if (r.request(0, sector, 512, true, buf) != 0) good = false;
+                r.mem.load(buf, back);
+                if (back != v) good = false;
+            }
+        });
+    for (size_t i = 2; i < cpus.size(); ++i) cpus[i].join();
+    stop = true;
+    cpus[0].join();
+    cpus[1].join();
+    CHECK(good && r.used_idx() == 24000 && !r.broken() && !r.irq.bad());
+}
+
 // ---------------------------------------------------------------- virtio-gpu and input
 
 struct FakeScreen : Screen {
@@ -1536,7 +1572,7 @@ int main() {
         {"virtio_self_modifying", virtio_self_modifying}, {"virtio_fuzz", virtio_fuzz},
         {"net_identity", net_identity}, {"net_transmit", net_transmit}, {"net_receive", net_receive},
         {"net_threads", net_threads}, {"net_fuzz", net_fuzz},
-        {"gpu_basics", gpu_basics}, {"gpu_picture", gpu_picture}, {"gpu_pointer", gpu_pointer}, {"gpu_fuzz", gpu_fuzz},
+        {"virtio_threads", virtio_threads}, {"gpu_basics", gpu_basics}, {"gpu_picture", gpu_picture}, {"gpu_pointer", gpu_pointer}, {"gpu_fuzz", gpu_fuzz},
         {"input_config", input_config}, {"input_events", input_events},
     };
     for (auto& t : tests) {

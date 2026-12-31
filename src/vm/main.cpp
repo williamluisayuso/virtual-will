@@ -1,5 +1,6 @@
 // Wires the components into one virtual machine and runs it.
 #include <windows.h>
+#include <intrin.h>
 
 #include <cstdio>
 #include <exception>
@@ -30,6 +31,17 @@ std::string to_utf8(const wchar_t* w) {
     return s;
 }
 
+// The time-stamp counters of real cores can be tens of cycles (some 20 ns) apart.
+// Linux then rejects them and uses a clock that takes a VM exit to read. So tell it
+// to accept them, if this processor promises that they all run at the same rate.
+bool counters_agree() {
+    int r[4];
+    __cpuid(r, 0x80000000);
+    if (unsigned(r[0]) < 0x80000007) return false;
+    __cpuid(r, 0x80000007);
+    return r[3] & 1 << 8;   // invariant TSC
+}
+
 // One power-on, from a blank machine to a power-off, reset or crash. Building
 // everything anew means that nothing of the previous run can leak into the next.
 vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* window) {
@@ -37,7 +49,7 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
     // Declaration order matters: later objects hold references to earlier ones.
     GuestMemory mem(cfg.ram_bytes);
     Bus bus;
-    auto hv = Hypervisor::create(mem, bus);
+    auto hv = Hypervisor::create(mem, bus, cfg.cpus);
     auto ioapic = IoApic::create(*hv);
     auto platform = LegacyPlatform::create(*ioapic, *hv, cfg.ram_bytes);
     std::unique_ptr<VirtioBlk> disk;
@@ -77,11 +89,13 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
             add_device(layout::kKeyboardBase, layout::kGsiKeyboard);
             add_device(layout::kTabletBase, layout::kGsiTablet);
         }
+        if (cfg.cpus > 1 && counters_agree() && cmdline.find("tsc=") == cmdline.npos)
+            cmdline += " tsc=reliable";
         entry = load_linux(mem, cfg.kernel, cfg.initrd, cmdline);
     } else {
         entry = load_flat(mem, cfg.flat);
     }
-    write_acpi_tables(mem);
+    write_acpi_tables(mem, cfg.cpus);
 
     auto serial = Serial::create(*ioapic, console);
     ioapic->attach(bus);

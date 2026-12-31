@@ -1,12 +1,13 @@
 // virtio-blk: one request queue on top of virtio_mmio.h.
 //
-// Everything runs on the vCPU thread, synchronously on QueueNotify, so there is
-// no locking. The guest is untrusted: a well-formed chain holding a bad request is
+// Requests run synchronously on the vCPU thread that writes QueueNotify. One mutex
+// guards everything, because any vCPU may do so. The guest is untrusted: a well-formed chain holding a bad request is
 // completed with an error status. Nothing here allocates or throws after create().
 #include "vw/io.h"
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include "disk_image.h"
 #include "virtio_mmio.h"
 #include "vw/layout.h"
@@ -52,8 +53,12 @@ public:
     void attach(Bus& bus) override {
         bus.add_mmio(layout::kVirtioBlkBase, layout::kVirtioSize, this);
     }
-    uint64_t mmio_read(uint64_t off, unsigned size) override { return virtio_.read(off, size); }
+    uint64_t mmio_read(uint64_t off, unsigned size) override {
+        std::lock_guard lock(mutex_);
+        return virtio_.read(off, size);
+    }
     void mmio_write(uint64_t off, unsigned size, uint64_t value) override {
+        std::lock_guard lock(mutex_);
         virtio_.write(off, size, value);
     }
 
@@ -155,6 +160,7 @@ private:
     GuestMemory& mem_;
     DiskImage disk_;
     const uint64_t capacity_;
+    std::mutex mutex_;
     VirtioMmio virtio_;
     SegList readable_, writable_;
 };

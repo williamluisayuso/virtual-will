@@ -1,5 +1,5 @@
 #pragma once
-// Owns the WHP partition and its single vCPU. Component: src/core.
+// Owns the WHP partition and its vCPUs. Component: src/core.
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -32,10 +32,10 @@ class Hypervisor : public ApicSink, public VmControl {
 public:
     // Throws std::runtime_error with a helpful message (for example, how to turn
     // on "Windows Hypervisor Platform") if the partition cannot be created.
-    static std::unique_ptr<Hypervisor> create(GuestMemory& mem, Bus& bus);
+    static std::unique_ptr<Hypervisor> create(GuestMemory& mem, Bus& bus, unsigned cpus = 1);
     virtual void set_eoi_listener(EoiListener* l) = 0;   // before run()
-    virtual void set_entry(const CpuEntry& e) = 0;       // before run()
-    virtual RunResult run() = 0;    // blocks the caller; it is the vCPU thread
+    virtual void set_entry(const CpuEntry& e) = 0;       // before run(); for the first vCPU
+    virtual RunResult run() = 0;    // blocks the caller, which becomes the first vCPU's thread
 };
 
 }  // namespace vw

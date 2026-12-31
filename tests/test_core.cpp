@@ -163,12 +163,12 @@ struct Vm {
     TestMmio mmio;
     std::unique_ptr<Hypervisor> hv;
 
-    explicit Vm(const Code& code) : mem(kRam) {
+    explicit Vm(const Code& code, unsigned cpus = 1) : mem(kRam) {
         bus.add_pio(kPort, 16, &ports);
         bus.add_pio(kReport, 4, &report);
         bus.add_pio(layout::kDebugExit, 1, &exit_port);
         bus.add_mmio(kDev, mmio.bytes.size(), &mmio);
-        hv = Hypervisor::create(mem, bus);
+        hv = Hypervisor::create(mem, bus, cpus);
         exit_port.ctl = hv.get();
         const uint64_t gdt[] = {0, 0, 0x00CF9B000000FFFF, 0x00CF93000000FFFF, 0x00AF9B000000FFFF};
         mem.store(layout::kGdt, gdt);
@@ -665,6 +665,81 @@ void test_apic_timer() {
     CHECK(vm.out(0) >= 5);
 }
 
+// The first CPU starts the others, waits until each has counted itself in [kOut],
+// reports 1 and goes on with `first`. The others go on with `others` (16-bit code).
+constexpr uint32_t kOthers = 0x5000;
+struct Smp : Vm {
+    Smp(unsigned cpus, const Code& first, const Code& others) : Vm(start(cpus, first), cpus) {
+        Code c;
+        c.op({0x31, 0xC0, 0x8E, 0xD8});                    // xor ax, ax; mov ds, ax
+        c.op({0xF0, 0xFF, 0x06}).d16(kOut);                // lock inc word [kOut]
+        c.b.insert(c.b.end(), others.b.begin(), others.b.end());
+        mem.write(kOthers, c.b.data(), c.b.size());
+    }
+    static Code start(unsigned cpus, const Code& first) {
+        Code c = with_interrupts();
+        c.put32(kApic + 0x300, 0xC4500).put32(kApic + 0x300, 0xC4600 | kOthers >> 12);   // INIT, SIPI
+        c.op({0x83, 0x3D}).d32(kOut).op({int(cpus - 1), 0x72, 0xF7});   // cmp [kOut], n; jb back
+        c.eax(1).report();
+        c.b.insert(c.b.end(), first.b.begin(), first.b.end());
+        return c;
+    }
+};
+
+void test_several_cpus() {
+    const Code spin = Code().op({0xEB, 0xFE}), halt = Code().op({0xF4, 0xEB, 0xFD});
+    const Code leave = Code().op({0xB0, 9, 0xE6, layout::kDebugExit, 0xF4, 0xEB, 0xFD});
+    const Code crash = Code().op({0x0F, 0x01, 0x1E}).d16(0x4100).op({0xCC});   // empty IDT; int3
+    for (unsigned n : {2u, 4u, 8u}) {
+        for (const Code& others : {spin, halt}) {
+            {
+                Smp vm(n, Code().exit(7), others);
+                CHECK(exited(vm.run("first CPU stops the rest"), 7));
+                CHECK(vm.out(0) == n - 1);
+            }
+            for (const Code& first : {spin, halt}) {
+                Smp vm(n, first, others);
+                std::thread t([&] {
+                    CHECK(vm.report.wait_for(1));
+                    vm.hv->request_stop(5);
+                });
+                CHECK(exited(vm.run("stop several CPUs"), 5));
+                t.join();
+            }
+        }
+        {
+            Smp vm(n, halt, leave);     // all others at once; the first one wins
+            CHECK(exited(vm.run("another CPU stops the VM"), 9));
+        }
+        {
+            Smp vm(n, spin, crash);
+            const RunResult r = vm.run("another CPU crashes");
+            CHECK(r.kind == Kind::TripleFault && contains(r.detail, "(CPU ") && !contains(r.detail, "(CPU 0)"));
+        }
+        {
+            Vm vm(Code().exit(3), n);   // the others are never started
+            CHECK(exited(vm.run("unused CPUs"), 3));
+        }
+    }
+    for (int i = 0; i < 200; ++i) {     // a stop at any moment of the start
+        Smp vm(4, spin, spin);
+        std::thread t([&] {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(i * 10);
+            while (std::chrono::steady_clock::now() < until) {}
+            vm.hv->request_stop(5);
+        });
+        CHECK(exited(vm.run("stop while starting"), 5));
+        t.join();
+    }
+    GuestMemory mem(kRam);
+    Bus bus;
+    for (unsigned n : {0u, 9u}) {
+        bool refused = false;
+        try { Hypervisor::create(mem, bus, n); } catch (const std::runtime_error&) { refused = true; }
+        CHECK(refused);
+    }
+}
+
 void test_create_destroy() {
     for (int i = 0; i < 20; ++i) {
         GuestMemory mem(kRam);
@@ -705,6 +780,7 @@ int main() try {
     test_eoi();
     test_send_from_callback();
     test_apic_timer();
+    test_several_cpus();
     test_create_destroy();
     return check_summary("core");
 } catch (const std::exception& e) {

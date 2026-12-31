@@ -29,7 +29,8 @@ inline constexpr unsigned kGsiTablet  = 11;
 inline constexpr unsigned kGsiRtc    = 8;
 inline constexpr unsigned kGsiSci    = 9;    // level-triggered, active high
 inline constexpr unsigned kIoApicPins = 24;
-inline constexpr uint8_t  kIoApicId   = 1;
+inline constexpr uint8_t  kIoApicId   = 8;    // CPUs have 0 to 7
+inline constexpr unsigned kMaxCpus    = 8;
 
 // Size of the virtual screen in pixels.
 inline constexpr uint32_t kScreenWidth = 1280, kScreenHeight = 800;

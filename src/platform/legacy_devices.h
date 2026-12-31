@@ -35,16 +35,18 @@ private:
 };
 
 // ISA devices are 8 bits wide: the bus splits wider accesses into bytes at
-// consecutive ports.
+// consecutive ports. The lock lets several vCPUs use a device at once.
 class BytePio : public PioDevice {
 public:
     uint32_t pio_read(uint16_t port, unsigned size) final {
+        std::lock_guard lock(port_mutex_);
         uint32_t v = 0;
         for (unsigned i = 0; i < size && i < 4; ++i)
             v |= uint32_t(read8(uint16_t(port + i))) << (i * 8);
         return v;
     }
     void pio_write(uint16_t port, unsigned size, uint32_t value) final {
+        std::lock_guard lock(port_mutex_);
         for (unsigned i = 0; i < size && i < 4; ++i)
             write8(uint16_t(port + i), uint8_t(value >> (i * 8)));
     }
@@ -52,6 +54,9 @@ public:
 protected:
     virtual uint8_t read8(uint16_t port) = 0;
     virtual void write8(uint16_t port, uint8_t v) = 0;
+
+private:
+    std::mutex port_mutex_;
 };
 
 // 8259 pair and ELCR. Registers only: interrupts go through the IOAPIC.

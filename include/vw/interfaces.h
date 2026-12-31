@@ -3,7 +3,7 @@
 //
 // LOCKING: a device may call IrqLines while holding its own lock. IrqLines and
 // ApicSink implementations must never call back into devices, except that the
-// IOAPIC calls ApicSink. VmControl methods only set state and wake the vCPU.
+// IOAPIC calls ApicSink. VmControl methods only set state and wake the vCPUs.
 #include <cstdint>
 #include <cstddef>
 

@@ -22,7 +22,9 @@ namespace vw::whp {
     X(WHvCancelRunVirtualProcessor)    \
     X(WHvGetVirtualProcessorRegisters) \
     X(WHvSetVirtualProcessorRegisters) \
-    X(WHvRequestInterrupt)
+    X(WHvRequestInterrupt)             \
+    X(WHvSuspendPartitionTime)         \
+    X(WHvResumePartitionTime)
 
 #define VW_WHP_EMULATION_FUNCTIONS(X) \
     X(WHvEmulatorCreateEmulator)      \

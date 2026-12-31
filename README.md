@@ -82,7 +82,8 @@ packages from Alpine's servers and needs about 1.2 GB), then start it:
     .\boot-linux.cmd desktop
 
 It has its own disk, `images/desktop-disk.img`, so the text system stays as it is. It uses
-2 GB of memory; `--memory 1G` works for light use. The user is called `user`, without a
+2 GB of memory and 4 processor cores; `--memory 1G` works for light use, and `--cpus 2`
+leaves more of the PC to Windows. The user is called `user`, without a
 password, and `doas` runs a command as root: `doas apk add gimp`.
 
 - Closing the window shuts Linux down, but programs do not ask about unsaved work first.
@@ -93,8 +94,8 @@ password, and `doas` runs a command as root: `doas apk add gimp`.
 - There is no 3D, sound or shared clipboard, and the processor draws everything.
 
 End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
-`installed`, `net`, `window`, `desktop`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
+`installed`, `net`, `cpus`, `window`, `desktop`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
 
 ## Status
-Version 0.5: one CPU, up to 3 GB of RAM, text console, screen, one disk, internet. Tested on an AMD
+Version 0.6: up to 8 CPUs, up to 3 GB of RAM, text console, screen, one disk, internet. Tested on an AMD
 CPU only. See [DESIGN.md](DESIGN.md).

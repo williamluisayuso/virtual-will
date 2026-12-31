@@ -159,12 +159,14 @@ Bytes make_facs() {
     return t;
 }
 
-Bytes make_madt() {
+Bytes make_madt(unsigned cpus) {
     Bytes t = table("APIC", 5);
     append(t, uint32_t(layout::kLocalApicBase));
     append(t, uint32_t(1));     // PCAT_COMPAT: an 8259 pair exists and must be masked
-    append(t, Bytes{0, 8, 0, 0});                          // CPU: UID 0, APIC ID 0
-    append(t, uint32_t(1));                                // enabled
+    for (unsigned i = 0; i < cpus; ++i) {
+        append(t, Bytes{0, 8, uint8_t(i), uint8_t(i)});    // CPU: UID, APIC ID
+        append(t, uint32_t(1));                            // enabled
+    }
     append(t, Bytes{1, 12, layout::kIoApicId, 0});
     append(t, uint32_t(layout::kIoApicBase));
     append(t, uint32_t(0));                                // first GSI
@@ -179,7 +181,7 @@ Bytes make_madt() {
 
 }  // namespace
 
-void write_acpi_tables(GuestMemory& mem) {
+void write_acpi_tables(GuestMemory& mem, unsigned cpus) {
     constexpr uint64_t kEnd = 0x100000;
     uint8_t* area = mem.translate(layout::kAcpiTables, kEnd - layout::kAcpiTables);
     if (!area) throw std::runtime_error("guest memory is too small for the ACPI tables");
@@ -196,7 +198,7 @@ void write_acpi_tables(GuestMemory& mem) {
     const uint32_t facs = place(make_facs());
     const uint32_t dsdt = place(make_dsdt());
     const uint32_t fadt = place(make_fadt(facs, dsdt));
-    const uint32_t madt = place(make_madt());
+    const uint32_t madt = place(make_madt(cpus));
 
     Bytes rsdt = table("RSDT", 1), xsdt = table("XSDT", 1);
     for (uint32_t t : {fadt, madt}) {

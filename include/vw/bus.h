@@ -7,7 +7,7 @@
 namespace vw {
 
 // size is 1, 2 or 4 for PIO; 1, 2, 4 or 8 for MMIO. Values are zero-extended.
-// Calls come from the vCPU thread. Never throw because of guest behaviour.
+// Calls come from any vCPU thread, several at once. Never throw because of guest behaviour.
 class PioDevice {
 public:
     virtual ~PioDevice() = default;

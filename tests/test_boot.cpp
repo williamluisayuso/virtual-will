@@ -543,7 +543,7 @@ void check_gas(const Bytes& t, size_t off, uint32_t legacy, uint8_t bits, uint8_
 void test_acpi() {
     GuestMemory m(16 * MiB);
     std::memset(m.translate(0xDF000, 0x22000), 0xEE, 0x22000);
-    write_acpi_tables(m);
+    write_acpi_tables(m, 4);
     CHECK(at<uint8_t>(m, 0xDFFFF) == 0xEE && at<uint8_t>(m, 0x100000) == 0xEE);
 
     const uint64_t rsdp = layout::kAcpiTables;
@@ -586,10 +586,10 @@ void test_acpi() {
     while (p + 2 <= madt.size() && madt[p + 1] >= 2) {
         if (madt[p] == 0) {
             ++cpus;
-            CHECK(madt[p + 1] == 8 && madt[p + 3] == 0 && f<uint32_t>(madt, p + 4) == 1);
+            CHECK(madt[p + 1] == 8 && madt[p + 3] == cpus - 1 && f<uint32_t>(madt, p + 4) == 1);
         } else if (madt[p] == 1) {
             ++ioapics;
-            CHECK(madt[p + 1] == 12 && madt[p + 2] == layout::kIoApicId);
+            CHECK(madt[p + 1] == 12 && madt[p + 2] == layout::kIoApicId && layout::kIoApicId >= layout::kMaxCpus);
             CHECK(f<uint32_t>(madt, p + 4) == 0xFEC00000 && f<uint32_t>(madt, p + 8) == 0);
         } else if (madt[p] == 2) {
             ++overrides;
@@ -602,7 +602,7 @@ void test_acpi() {
         }
         p += madt[p + 1];
     }
-    CHECK(p == madt.size() && cpus == 1 && ioapics == 1 && overrides == 2);
+    CHECK(p == madt.size() && cpus == 4 && ioapics == 1 && overrides == 2);
 
     GuestMemory small(MiB - 4096);
     CHECK(attempt([&] { write_acpi_tables(small); }) == Outcome::Rejected);

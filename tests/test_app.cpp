@@ -58,6 +58,12 @@ void test_valid_args() {
     CHECK(parse_args({"--flat", "caf\xC3\xA9.bin"}).flat == "caf\xC3\xA9.bin");
 }
 
+void test_cpus() {
+    CHECK(parse_args({"--flat", "f"}).cpus == 1 && parse_args({"--flat", "f", "--cpus", "4"}).cpus == 4);
+    CHECK(parse_args({"--flat", "f", "--cpus=1"}).cpus == 1 && parse_args({"--flat", "f", "--cpus", "8"}).cpus == 8);
+    for (const char* s : {"0", "9", "12", "-1", "x", "2 ", "04", "1.5"})
+        CHECK(rejects({"--flat", "f", "--cpus", s}, {"--cpus", s, "1 to 8"}));
+}
 void test_memory() {
     auto mem = [](const char* s) { return parse_args({"--flat", "f", "--memory", s}).ram_bytes; };
     CHECK(mem("512") == 512ull << 20);
@@ -129,10 +135,10 @@ void test_help_and_version() {
 
     std::string help = help_text();
     for (const char* s : {"--kernel", "--flat", "--initrd", "--cmdline", "--disk", "--read-only",
-                          "--memory", "--forward", "--no-reboot", "--display", "--help", "--version", "Examples", "Ctrl+A X"})
+                          "--memory", "--forward", "--no-reboot", "--display", "--cpus", "--help", "--version", "Examples", "Ctrl+A X"})
         CHECK(help.find(s) != std::string::npos);
     CHECK(help.back() == '\n');
-    CHECK(version_text() == "Virtual Will 0.5.0");
+    CHECK(version_text() == "Virtual Will 0.6.0");
 }
 
 // ---- Input filters ----
@@ -453,6 +459,7 @@ void test_interactive() {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--console-child") return console_child();
     test_valid_args();
+    test_cpus();
     test_memory();
     test_bad_args();
     test_help_and_version();

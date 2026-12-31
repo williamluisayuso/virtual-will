@@ -1,6 +1,6 @@
 """End-to-end test: boot Alpine Linux in Virtual Will and use it over the serial port.
 
-usage: python tests/linux_boot.py basic|disk|reboot|installed|net|window|desktop|repeat [count]
+usage: python tests/linux_boot.py basic|disk|reboot|installed|net|cpus|window|desktop|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
 import concurrent.futures, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
@@ -428,6 +428,65 @@ def reboot():
         remove(folder)
 
 
+def cpus():
+    """Four CPUs: every byte survives when all of them write, restart and stop at once."""
+    folder = tempfile.mkdtemp(dir=os.path.join(ROOT, "build", "tmp"))
+    # Each CPU has its own writer; a fifth load keeps the network and serial port busy.
+    busy = ("mkdir -p /root/w; for c in 0 1 2 3; do (while :; do taskset -c $c dd if=/dev/urandom of=/root/w/$c "
+            "bs=64k count=64 conv=fsync 2>/dev/null; done) & done; (while :; do ping -c 1 -W 1 10.0.2.2; done) >/dev/null 2>&1 & true")
+    try:
+        image = os.path.join(folder, "linux.img")
+        subprocess.run([sys.executable, os.path.join(ROOT, "tools", "install_linux.py"), "--size", "1",
+                        "--output", image], check=True, stdout=subprocess.DEVNULL)
+
+        def ok(vm, command, timeout=60):
+            status, out = vm.run(command, timeout)
+            assert status == 0, f"{command}: {out}"
+            return out
+
+        def healthy(vm):
+            assert ok(vm, "nproc") == "4"
+            assert ok(vm, "cat /sys/devices/system/clocksource/clocksource0/current_clocksource") in ("tsc", "tsc-early")
+            assert abs(int(ok(vm, "date +%s")) - time.time()) <= 2, "the clock is wrong"
+            bad = vm.run(r"dmesg | grep -iE 'ext4-fs error|i/o error|call trace|oops:|nobody cared|lockup|unstable|rcu.*stall|not responding|marking tsc'")[1]
+            assert not bad, bad
+
+        check = ("for i in 0 1 2 3 4 5; do (sha256sum < /root/f$i | cut -c1-64 | cmp - /root/s$i || touch /tmp/bad) & done; "
+                 "wait; [ ! -e /tmp/bad ]")
+
+        def body(vm):
+            healthy(vm)
+            for c in (1, 2, 3):   # off and on again
+                ok(vm, f"echo 0 > /sys/devices/system/cpu/cpu{c}/online && [ $(nproc) = 3 ] && "
+                       f"echo 1 > /sys/devices/system/cpu/cpu{c}/online && [ $(nproc) = 4 ]")
+            ok(vm, "for i in 0 1 2 3 4 5; do (head -c 40000000 /dev/urandom | tee /root/f$i | sha256sum | cut -c1-64 > /root/s$i) & done; wait; sync; "
+                   "echo 3 > /proc/sys/vm/drop_caches")
+            ok(vm, check)
+            for i in range(6):
+                vm.run(busy)
+                time.sleep(1.5)
+                vm.send("reboot -f\n" if i % 2 else "reboot\n")
+                vm.login()
+                healthy(vm)
+                ok(vm, check)
+            vm.run(busy)
+            time.sleep(1)
+            vm.finish("poweroff")
+
+        def after(vm):   # that shutdown must leave perfect files and a perfect file system
+            healthy(vm)
+            ok(vm, check)
+            out = ok(vm, "sync; echo u > /proc/sysrq-trigger; sleep 2; e2fsck -fn /dev/vda 2>&1")
+            assert "Pass 5" in out, out
+            vm.finish("poweroff -f")
+
+        for step in (body, after):
+            session(step, disk=image, read_only=False, installed=True, net=True, extra=["--cpus", "4"])
+        print("PASS cpus: 240 MB checked after each of 6 restarts with every CPU busy")
+    finally:
+        remove(folder)
+
+
 def window_test():
     """The screen shows exactly what Linux drew; typing, rebooting and closing work."""
     import window
@@ -522,7 +581,7 @@ def desktop():
             print(f"closing the window: off after {time.monotonic() - t:.1f} s")
 
         for _ in range(2):   # the second start finds a disk that was shut down properly
-            session(body, disk=image, read_only=False, installed=True, net=True, memory="2G", extra=["--display"])
+            session(body, disk=image, read_only=False, installed=True, net=True, memory="2G", extra=["--display", "--cpus", "4"])
         print("PASS desktop")
     finally:
         remove(folder)
@@ -538,6 +597,8 @@ if __name__ == "__main__":
         installed()
     elif what == "net":
         network()
+    elif what == "cpus":
+        cpus()
     elif what == "window":
         window_test()
     elif what == "desktop":

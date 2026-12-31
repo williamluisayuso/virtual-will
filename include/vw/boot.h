@@ -16,6 +16,6 @@ CpuEntry load_linux(GuestMemory& mem, const std::string& kernel,
 CpuEntry load_flat(GuestMemory& mem, const std::string& image);
 
 // RSDP, XSDT, FADT, DSDT (with \_S5) and MADT at layout::kAcpiTables.
-void write_acpi_tables(GuestMemory& mem);
+void write_acpi_tables(GuestMemory& mem, unsigned cpus = 1);
 
 }  // namespace vw

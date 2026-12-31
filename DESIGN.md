@@ -3,12 +3,12 @@
 A small type-2 hypervisor for Windows on x86-64. Windows Hypervisor Platform (WHP)
 runs guest code on the real CPU; Virtual Will supplies memory, devices, boot and UI.
 
-## Version 0.5 scope
-One vCPU, up to 3 GiB RAM, serial console, one virtio disk, one virtio network card
+## Version 0.6 scope
+One to eight vCPUs, up to 3 GiB RAM, serial console, one virtio disk, one virtio network card
 with outgoing internet access and TCP ports forwarded from this PC, and two guest types: flat test images and Linux
 bzImage. A window can show a
 virtio 2D screen with a keyboard and an absolute mouse. Not in scope: 3D, sound, shared
-clipboard, connections from other computers, IPv6, USB, PCI, SMP,
+clipboard, connections from other computers, IPv6, USB, PCI,
 snapshots, BIOS/UEFI.
 
 ## Components
@@ -37,4 +37,7 @@ snapshots, BIOS/UEFI.
    to be fine and refuses the rest; keep it that way.
 7. The guest only ever hands pixels to the window. It gets keys and mouse positions
    only while they belong to that window, and nothing else from Windows.
-8. The local APIC is emulated by Windows in xAPIC mode; HLT is handled there too.
+8. Every vCPU has its own thread in WHvRunVirtualProcessor and its own emulator. Any of
+   them may call any device at any time, so every device has a lock. All vCPUs stop together:
+   set Machine::stop, then cancel each one.
+9. The local APIC is emulated by Windows in xAPIC mode; HLT is handled there too.
