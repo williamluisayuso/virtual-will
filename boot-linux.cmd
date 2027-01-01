@@ -3,7 +3,7 @@ rem Boots Linux from the permanent disk if there is one, otherwise the live syst
 rem   boot-linux                normal start, with internet access; a website on port
 rem                             8080 in Linux opens at http://localhost:8080
 rem   boot-linux offline        without a network card
-rem   boot-linux desktop        a graphical desktop in its own window, with 4 cores; create it once with
+rem   boot-linux desktop        a graphical desktop in its own window, with sound and 4 cores; create it once with
 rem                             python tools\install_linux.py --desktop
 rem   boot-linux live           the live system, which forgets everything (no internet)
 rem   boot-linux --forward 8080:80    another port: Windows 8080 to Linux 80
@@ -19,7 +19,7 @@ set "CPU="
 set "SCREEN="
 set "TTY="
 if /i "%~1"=="offline" set "NET=" & set "FWD=" & shift
-if /i "%~1"=="desktop" set "MODE=desktop" & set "MEM=--memory 2G" & set "CPU=--cpus 4" & set "SCREEN=--display" & set "TTY= console=tty0" & shift
+if /i "%~1"=="desktop" set "MODE=desktop" & set "MEM=--memory 2G" & set "CPU=--cpus 4" & set "SCREEN=--display --sound" & set "TTY= console=tty0" & shift
 if /i "%~1"=="offline" set "NET=" & set "FWD=" & shift
 if /i "%~1"=="live" set "MODE=live" & shift
 set "ARGS=%1 %2 %3 %4 %5 %6 %7 %8 %9"

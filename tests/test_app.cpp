@@ -107,6 +107,8 @@ void test_bad_args() {
     CHECK(!parse_args({"--flat", "f", "--net"}).disk_read_only);
     CHECK(rejects({"--flat", "f", "--net", "--net"}, {"--net", "more than once"}));
     CHECK(parse_args({"--flat", "f", "--no-reboot"}).no_reboot && !parse_args({"--flat", "f", "--net"}).no_reboot);
+    CHECK(parse_args({"--flat", "f", "--sound"}).sound && !parse_args({"--flat", "f", "--display"}).sound);
+    CHECK_THROWS(parse_args({"--flat", "f", "--sound=1"}));
     CHECK(parse_args({"--flat", "f", "--display"}).display && !parse_args({"--flat", "f", "--no-reboot"}).display);
     CHECK(rejects({"--flat", "f", "--net=yes"}, {"--net", "does not take a value"}));
     CHECK(rejects({"--flat", "f", "--read-only=yes"}, {"--read-only", "does not take a value"}));
@@ -135,10 +137,10 @@ void test_help_and_version() {
 
     std::string help = help_text();
     for (const char* s : {"--kernel", "--flat", "--initrd", "--cmdline", "--disk", "--read-only",
-                          "--memory", "--forward", "--no-reboot", "--display", "--cpus", "--help", "--version", "Examples", "Ctrl+A X"})
+                          "--memory", "--forward", "--no-reboot", "--display", "--sound", "--cpus", "--help", "--version", "Examples", "Ctrl+A X"})
         CHECK(help.find(s) != std::string::npos);
     CHECK(help.back() == '\n');
-    CHECK(version_text() == "Virtual Will 0.6.0");
+    CHECK(version_text() == "Virtual Will 0.7.0");
 }
 
 // ---- Input filters ----

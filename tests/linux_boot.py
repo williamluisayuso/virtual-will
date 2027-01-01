@@ -1,9 +1,9 @@
 """End-to-end test: boot Alpine Linux in Virtual Will and use it over the serial port.
 
-usage: python tests/linux_boot.py basic|disk|reboot|installed|net|cpus|window|desktop|repeat [count]
+usage: python tests/linux_boot.py basic|disk|reboot|installed|net|cpus|window|sound|desktop|repeat [count]
 Needs the Alpine image and extracted boot files in images/ (see README.md).
 """
-import concurrent.futures, hashlib, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import array, concurrent.futures, hashlib, math, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ISO = os.path.join(ROOT, "images", "alpine-virt-3.25.1-x86_64.iso")
@@ -545,6 +545,90 @@ def window_test():
     print("PASS window: exact picture, typing, reboot and closing")
 
 
+class Listener:
+    """Records what Windows plays from a VM, for a number of seconds."""
+
+    def __init__(self, vm, seconds):
+        self.file = os.path.join(ROOT, "build", "tmp", f"heard-{vm.p.pid}.raw")
+        self.p = subprocess.Popen([os.path.join(ROOT, "bin", "listen.exe"), str(vm.p.pid), str(seconds), self.file],
+                                  stdout=subprocess.PIPE, text=True)
+        line = self.p.stdout.readline().strip()
+        assert line == "listening", line
+
+    def result(self):
+        """The samples of the left side."""
+        assert self.p.wait(60) == 0
+        sound = array.array("h")
+        with open(self.file, "rb") as f:
+            sound.frombytes(f.read())
+        os.remove(self.file)
+        assert all(abs(a - b) <= 2 for a, b in zip(sound[0::2], sound[1::2])), "left and right differ"
+        return sound[0::2]
+
+
+def check_tone(heard, seconds, period=48):
+    """A steady tone of one length without gaps, clicks or silence inside."""
+    loud = [i for i, v in enumerate(heard) if abs(v) > 20]
+    assert loud, "nothing was heard"
+    first, last = loud[0], loud[-1]
+    length = (last - first) / 48000
+    peak = max(abs(v) for v in heard[first:last])
+    # A clean tone repeats itself exactly, whatever Windows' volume for it is.
+    bad = [i for i in range(first + 2 * period, last - period) if abs(heard[i] - heard[i - period]) > max(3, peak // 20)]
+    print(f"heard {length:.3f} s of {seconds} s, peak {peak}, {len(bad)} wrong samples")
+    assert not bad, f"clicks or gaps, the first after {(bad[0] - first) / 48000:.3f} s"
+    assert abs(length - seconds) < 0.01
+
+
+def make_tone(vm, seconds):
+    """Writes /tmp/tone: 1000 Hz, rather quiet, 16-bit stereo at 48 kHz."""
+    wave = [round(600 * math.sin(2 * math.pi * i / 48)) for i in range(48)]
+    octal = "".join("\\%03o" % b for v in wave for b in struct.pack("<hh", v, v))
+    vm.run("rm -f /tmp/period")
+    for part in range(0, len(octal), 400):   # in pieces, as a terminal line has a limit
+        vm.run(f"printf '{octal[part:part + 400]}' >> /tmp/period")
+    out = vm.run(f"yes /tmp/period | head -n {1000 * seconds} | xargs cat > /tmp/tone; chmod a+r /tmp/tone; wc -c < /tmp/tone")[1]
+    assert out == str(192000 * seconds), out
+
+
+def sound():
+    """Needs internet, for the program that plays. The tone is a quiet one."""
+    def body(vm):
+        vm.run("setup-interfaces -a < /dev/null; ifup eth0; "
+               "echo https://dl-cdn.alpinelinux.org/alpine/v3.25/main > /etc/apk/repositories")
+        status, out = vm.run("apk add -q --no-progress alsa-utils && modprobe virtio_snd && sleep 1 && aplay -l", 120)
+        print(out[-300:])
+        assert status == 0 and "card 0" in out
+        assert vm.run("cat /sys/module/virtio_snd/parameters/msg_timeout_ms")[1] == "5000"
+        assert vm.run("arecord -l 2>&1 | grep -c card")[1] == "0", "there is a microphone"
+        play = "aplay -q -D hw:0,0 -t raw -f S16_LE -r 48000 -c 2"
+        make_tone(vm, 5)
+        for cpu_load in (False, True):
+            if cpu_load:
+                vm.run("for i in 1 2; do sha256sum /dev/zero & done")
+            ear = Listener(vm, 9)
+            t = time.monotonic()
+            status, out = vm.run(f"{play} /tmp/tone 2>&1")
+            assert status == 0, (status, out, vm.run("dmesg | tail -n 5")[1])
+            print(f"played in {time.monotonic() - t:.2f} s" + ", with two busy programs" * cpu_load)
+            check_tone(ear.result(), 5)
+        vm.run("killall sha256sum")
+        # Programs that stop in the middle, over and over.
+        make_tone(vm, 1)
+        assert vm.run(f"for i in $(seq 10); do timeout -s KILL 0.3 {play} /tmp/tone; done; {play} /tmp/tone", 60)[0] == 0
+        bad = vm.run(r"dmesg | grep -v 'ommand line' | grep -iE 'snd|call trace|nobody cared'")[1]
+        assert not bad, bad
+        # Reboot while it plays.
+        vm.send(f"(while true; do {play} /tmp/tone; done) > /dev/null 2>&1 &\n")
+        time.sleep(1.5)
+        vm.send("reboot\n")
+        vm.login()
+        vm.finish("poweroff")
+
+    session(body, net=True, extra=["--sound", "--cpus", "2"])
+    print("PASS sound: exact, without gaps, under load, and no microphone")
+
+
 def desktop():
     """Installs the desktop from scratch and uses it. Needs internet; takes some minutes."""
     import window
@@ -570,6 +654,16 @@ def desktop():
             time.sleep(1)
             w.save(os.path.join(ROOT, "build", "tmp", "desktop.png"))
             assert vm.run("rmdir /home/user/typed")[0] == 0, "typing did not work; see build/tmp/desktop.png"
+            make_tone(vm, 3)
+            ear = Listener(vm, 7)
+            status, out = vm.run("su user -c 'XDG_RUNTIME_DIR=/run/user/1000 pacat --raw --rate=48000 --format=s16le "
+                                 "--channels=2 /tmp/tone' 2>&1")
+            assert status == 0, out
+            check_tone(ear.result(), 3)
+            w.click(1158, 13)   # the volume button
+            time.sleep(1)
+            w.save(os.path.join(ROOT, "build", "tmp", "desktop-volume.png"))
+            w.click(1158, 13)
             w.click(664, 776)   # Firefox in the dock
             browser = vm.run("for i in $(seq 40); do pgrep -f firefox-esr && break; sleep 0.5; done", 40)[1]
             time.sleep(8)
@@ -581,7 +675,7 @@ def desktop():
             print(f"closing the window: off after {time.monotonic() - t:.1f} s")
 
         for _ in range(2):   # the second start finds a disk that was shut down properly
-            session(body, disk=image, read_only=False, installed=True, net=True, memory="2G", extra=["--display", "--cpus", "4"])
+            session(body, disk=image, read_only=False, installed=True, net=True, memory="2G", extra=["--display", "--sound", "--cpus", "4"])
         print("PASS desktop")
     finally:
         remove(folder)
@@ -601,6 +695,8 @@ if __name__ == "__main__":
         cpus()
     elif what == "window":
         window_test()
+    elif what == "sound":
+        sound()
     elif what == "desktop":
         desktop()
     elif what == "reboot":

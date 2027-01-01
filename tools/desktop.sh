@@ -3,7 +3,7 @@
 # after install.sh. Adds a graphical desktop to the Linux system on /dev/vda.
 # Packages come from Alpine's servers; apk checks their signatures.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-/bin/busybox mkdir -p /proc /sys /dev /mnt
+/bin/busybox mkdir -p /proc /sys /dev /mnt /tmp
 /bin/busybox mount -t devtmpfs dev /dev
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sys /sys
@@ -12,6 +12,7 @@ exec </dev/console >/dev/console 2>&1
 trap 'sync; poweroff -f; sleep 60' EXIT
 fail() { echo "VW-INSTALL-FAILED: $1"; exit 1; }
 option() { sed -n "s/.*vw_$1=\([A-Za-z0-9_+/-]*\).*/\1/p" /proc/cmdline; }
+. /vw/sound.sh
 in_linux() { chroot /mnt "$@"; }
 
 modprobe -a virtio_blk ext4 virtio_net af_packet || fail "loading drivers"
@@ -30,6 +31,7 @@ in_linux apk add -q --no-progress \
     xfce4 xfce4-terminal mousepad thunar-volman adwaita-icon-theme font-dejavu font-noto \
     dbus elogind polkit-elogind lightdm-gtk-greeter \
     firefox-esr doas tzdata || fail "installing the desktop"
+setup_sound /mnt || fail "installing sound"
 
 echo "VW: Configuring"
 # eudev finds devices for the desktop; it replaces mdev.

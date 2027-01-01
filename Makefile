@@ -13,7 +13,7 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -DUNICODE -D_UNICO
 LDFLAGS := -static
 # WinHvPlatform is loaded at run time (src/core/whp_api.cpp), so it is not linked.
 LDLIBS :=
-COMPONENTS := core platform io net boot app ui
+COMPONENTS := core platform io net boot app ui audio
 # Static libslirp and friends, from tools/get_libslirp.sh. Only src/net uses them.
 SLIRP := third_party/ucrt64-pkgs/ucrt64
 LDLIBS += -L$(SLIRP)/lib -lslirp -lglib-2.0 -lintl -liconv -lpcre2-8 -lws2_32 -liphlpapi \
@@ -47,7 +47,11 @@ test-$(1): bin/test_$(1).exe
 	./bin/test_$(1).exe
 endef
 $(foreach c,$(COMPONENTS),$(eval $(call suite,$(c))))
-test: $(addprefix test-,$(COMPONENTS))
+# Records what a program plays, for tests/linux_boot.py sound
+bin/listen.exe: tests/listen.cpp
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $< -lole32 -luuid
+test: bin/listen.exe $(addprefix test-,$(COMPONENTS))
 guests:
 	$(MAKE) -C guests
 clean:

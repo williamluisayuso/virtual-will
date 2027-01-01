@@ -1259,7 +1259,7 @@ struct FakeScreen : Screen {
     }
 };
 
-// A driver for any virtio device with two queues.
+// A driver for any virtio device with up to four queues.
 struct DevRig {
     static constexpr uint64_t kRings = 0x10000, kReq = 0x30000, kResp = 0x40000, kPixels = 0x100000;
     const uint64_t base;
@@ -1267,21 +1267,22 @@ struct DevRig {
     GuestMemory mem{kRam};
     FakeIrq irq;
     Bus bus;
-    uint16_t idx[2]{};
+    uint16_t idx[4]{};
     uint32_t num = 64;
+    const int queues;
 
-    DevRig(uint64_t b, unsigned g) : base(b), gsi(g) {}
+    DevRig(uint64_t b, unsigned g, int q = 2) : base(b), gsi(g), queues(q) {}
     static uint64_t ring(int q) { return kRings + unsigned(q) * 0x8000; }
     uint32_t rd(uint64_t o, unsigned size = 4) { return uint32_t(bus.mmio_read(base + o, size)); }
     void wr(uint64_t o, uint32_t v, unsigned size = 4) { bus.mmio_write(base + o, size, v); }
     void init(uint32_t n = 64) {
         num = n;
-        idx[0] = idx[1] = 0;
-        std::memset(mem.translate(kRings, 0x10000), 0, 0x10000);
+        for (uint16_t& i : idx) i = 0;
+        std::memset(mem.translate(kRings, 0x20000), 0, 0x20000);
         wr(0x70, 0); wr(0x70, 3);
         wr(0x24, 1); wr(0x20, 1);
         wr(0x70, 11);
-        for (int q : {0, 1}) {
+        for (int q = 0; q < queues; ++q) {
             wr(0x30, uint32_t(q)); wr(0x38, n);
             wr(0x80, uint32_t(ring(q)));
             wr(0x90, uint32_t(ring(q) + 0x2000));
@@ -1554,6 +1555,267 @@ void input_events() {
     r.dev->send(nullptr, 0);
 }
 
+// ---------------------------------------------------------------- virtio-snd
+
+struct FakeOut : SoundOut {
+    int wakes = 0;
+    void wake() override { ++wakes; }
+};
+
+struct SoundRig : DevRig {
+    static constexpr uint32_t OK = 0x8000, BAD = 0x8001, UNSUPPORTED = 0x8002, ERR = 0x8003;
+    enum : uint32_t { INFO = 0x100, PARAMS, PREPARE, RELEASE, START, STOP };
+    FakeOut out;
+    bool ready = true;
+    std::unique_ptr<VirtioSnd> dev = VirtioSnd::create(mem, irq, out);
+    SoundRig() : DevRig(layout::kSoundBase, layout::kGsiSound, 4) { dev->attach(bus); init(); }
+
+    // Sends a control request and returns the status of the answer.
+    uint32_t cmd(std::vector<uint32_t> body, uint32_t room = 512) {
+        mem.write(kReq, body.data(), body.size() * 4);
+        std::memset(mem.translate(kResp, 512), 0xEE, 512);
+        desc(0, 0, kReq, uint32_t(body.size() * 4), NEXT, 1);
+        desc(0, 1, kResp, room, WRITE);
+        push(0, 0);
+        kick(0);
+        uint32_t t = 0;
+        mem.load(kResp, t);
+        if (body[0] == START && t == 0xEEEEEEEE && ready) {   // answered when the speaker is
+            int16_t none[2];
+            dev->pull(none, 0, 0);
+            mem.load(kResp, t);
+        }
+        return t;
+    }
+    // format 5: 16 bits; rate 7: 48 kHz
+    uint32_t params(uint32_t buffer = 7680, uint32_t period = 1920, uint32_t channels = 2, uint32_t format = 5,
+                    uint32_t rate = 7, uint32_t features = 0) {
+        return cmd({PARAMS, 0, buffer, period, features, channels | format << 8 | rate << 16});
+    }
+    void play() { CHECK(params() == OK && cmd({PREPARE, 0}) == OK && cmd({START, 0}) == OK); }
+
+    // Buffer i holds the given samples, with its status in a place of its own.
+    uint64_t status_at(unsigned i) const { return kResp + 0x1000 + 8 * i; }
+    void give(unsigned i, const std::vector<int16_t>& samples, uint32_t stream = 0, int q = 2) {
+        const uint64_t at = kPixels + 0x4000 * i;
+        mem.store(at, stream);
+        mem.write(at + 4, samples.data(), samples.size() * 2);
+        mem.store(status_at(i), ~0ull);
+        desc(q, 3 * i, at, 4, NEXT, 3 * i + 1);
+        desc(q, 3 * i + 1, at + 4, uint32_t(samples.size() * 2), NEXT, 3 * i + 2);
+        desc(q, 3 * i + 2, status_at(i), 8, WRITE);
+        push(q, 3 * i);
+        kick(q);
+    }
+    uint32_t status(unsigned i) { uint32_t v = 0; mem.load(status_at(i), v); return v; }
+    uint32_t latency(unsigned i) { uint32_t v = 0; mem.load(status_at(i) + 4, v); return v; }
+    std::vector<int16_t> pull(size_t frames, bool& playing, size_t queued = 0) {
+        std::vector<int16_t> v(frames * 2 + 2, 0x7777);
+        playing = dev->pull(v.data(), frames, queued);
+        CHECK(v[frames * 2] == 0x7777 && v[frames * 2 + 1] == 0x7777);
+        v.resize(frames * 2);
+        return v;
+    }
+};
+
+std::vector<int16_t> ramp(int from, size_t samples) {
+    std::vector<int16_t> v(samples);
+    for (size_t i = 0; i < samples; ++i) v[i] = int16_t(from + int(i));
+    return v;
+}
+
+void sound_control() {
+    SoundRig r;
+    CHECK(r.rd(0x08) == 25);
+    CHECK(r.rd(0x100) == 0 && r.rd(0x104) == 1 && r.rd(0x108) == 0);   // one stream only
+    CHECK(r.cmd({r.INFO, 0, 1, 32}) == r.OK);
+    CHECK(r.irq.take(layout::kGsiSound) == 1);
+    uint64_t formats = 0, rates = 0;
+    uint32_t shape = 0;
+    r.mem.load(r.kResp + 12, formats);
+    r.mem.load(r.kResp + 20, rates);
+    r.mem.load(r.kResp + 28, shape);
+    CHECK(formats == 1 << 5 && rates == 1 << 7 && shape == 0x020200);   // an output, two channels
+    for (const std::vector<uint32_t>& bad : std::vector<std::vector<uint32_t>>{
+             {r.INFO, 0, 2, 32}, {r.INFO, 1, 1, 32}, {r.INFO, 0, 1, 31}, {r.INFO, 0, 0xFFFFFFFF, 32}, {r.INFO}, {r.INFO, 0},
+             {r.PREPARE, 1}, {r.PREPARE}, {r.PARAMS, 0, 7680, 1920}})
+        CHECK(r.cmd(bad) == r.BAD);
+    CHECK(r.cmd({r.INFO, 0, 1, 32}, 35) == r.BAD);   // no room for the answer
+    for (uint32_t code : {0u, 1u, 2u, 0x106u, 0x200u, 0xFFFFFFFFu}) CHECK(r.cmd({code, 0, 1, 32}) == r.UNSUPPORTED);
+
+    for (uint32_t c : {r.PREPARE, r.START, r.STOP, r.RELEASE}) CHECK(r.cmd({c, 0}) == r.ERR);   // no parameters yet
+    CHECK(r.params(7680, 1920, 1) == r.UNSUPPORTED && r.params(7680, 1920, 2, 6) == r.UNSUPPORTED);
+    CHECK(r.params(7680, 1920, 2, 5, 6) == r.UNSUPPORTED && r.params(7680, 1920, 2, 5, 7, 1) == r.UNSUPPORTED);
+    CHECK(r.params(0, 1920) == r.BAD && r.params(7680, 0) == r.BAD && r.params(7680, 1919) == r.BAD);
+    CHECK(r.params(7681, 1920) == r.BAD && r.params(0x80000000, 0x40000000) == r.BAD);
+    CHECK(r.cmd({r.PREPARE, 0}) == r.ERR);
+
+    CHECK(r.params() == r.OK);
+    CHECK(r.cmd({r.START, 0}) == r.ERR);
+    CHECK(r.cmd({r.PREPARE, 0}) == r.OK && r.cmd({r.PREPARE, 0}) == r.OK);
+    CHECK(r.out.wakes == 0);
+    CHECK(r.cmd({r.START, 0}) == r.OK && r.out.wakes == 1);
+    for (uint32_t c : {r.START, r.PREPARE, r.RELEASE}) CHECK(r.cmd({c, 0}) == r.ERR);
+    CHECK(r.params() == r.ERR);
+    CHECK(r.cmd({r.STOP, 0}) == r.OK && r.cmd({r.STOP, 0}) == r.ERR);
+    CHECK(r.cmd({r.START, 0}) == r.OK && r.out.wakes == 2);   // a pause and then on
+    CHECK(r.cmd({r.STOP, 0}) == r.OK && r.cmd({r.RELEASE, 0}) == r.OK);
+    CHECK(r.cmd({r.PREPARE, 0}) == r.OK);                     // the parameters are still there
+
+    // The answer to a start waits for the speaker, or for the next request.
+    r.ready = false;
+    uint16_t answers = r.used(0);
+    CHECK(r.cmd({r.START, 0}) == 0xEEEEEEEE && r.used(0) == answers);
+    bool playing = false;
+    r.pull(1, playing);
+    CHECK(playing && r.used(0) == ++answers && r.cmd({r.STOP, 0}) == r.OK && ++answers);
+    CHECK(r.cmd({r.START, 0}) == 0xEEEEEEEE && r.used(0) == answers);
+    CHECK(r.cmd({r.STOP, 0}) == r.OK && r.used(0) == (answers += 2));
+    // Two requests at once: a start and a stop.
+    r.mem.store(r.kReq, uint64_t(r.START));
+    r.mem.store(r.kReq + 16, uint64_t(r.STOP));
+    for (unsigned i : {0u, 1u}) {
+        r.desc(0, 2 * i, r.kReq + 16 * i, 8, NEXT, 2 * i + 1);
+        r.desc(0, 2 * i + 1, r.kResp + 16 * i, 8, WRITE);
+        r.push(0, 2 * i);
+    }
+    r.kick(0);
+    CHECK(r.used(0) == answers);
+    r.pull(1, playing);
+    CHECK(!playing && r.used(0) == (answers += 2));
+    CHECK(r.cmd({r.START, 0}) == 0xEEEEEEEE);
+    r.init();                                                 // forgets the start as well
+    r.pull(1, playing);
+    CHECK(!playing && r.used(0) == 0);
+    r.ready = true;
+    CHECK(r.cmd({r.PREPARE, 0}) == r.ERR);                    // a reset forgets them
+    CHECK(!r.broken() && !r.irq.bad());
+}
+
+void sound_playing() {
+    SoundRig r;
+    bool playing = true;
+    CHECK(r.pull(10, playing) == std::vector<int16_t>(20) && !playing);
+    CHECK(r.params() == r.OK && r.cmd({r.PREPARE, 0}) == r.OK);
+    r.give(0, ramp(1, 200));       // Linux hands over sound before it starts
+    r.give(1, ramp(201, 200));
+    CHECK(r.pull(10, playing) == std::vector<int16_t>(20) && !playing && r.used(2) == 0);
+    CHECK(r.cmd({r.START, 0}) == r.OK);
+    CHECK(r.rd(0x60) == 1);
+    r.wr(0x64, 1);
+    r.irq.take(layout::kGsiSound);
+    CHECK(r.pull(60, playing) == ramp(1, 120) && playing && r.used(2) == 0);
+    CHECK(r.irq.take(layout::kGsiSound) == 0);
+    CHECK(r.pull(60, playing, 1000) == ramp(121, 120) && r.used(2) == 1);   // across two buffers
+    CHECK(r.irq.take(layout::kGsiSound) == 1);
+    CHECK(r.status(0) == r.OK && r.latency(0) == 1060 * 4 && r.status(1) == 0xFFFFFFFF);
+    CHECK(r.cmd({r.STOP, 0}) == r.OK);
+    CHECK(r.pull(10, playing) == std::vector<int16_t>(20) && !playing && r.used(2) == 1);   // paused
+    CHECK(r.cmd({r.START, 0}) == r.OK);
+    std::vector<int16_t> rest = ramp(241, 160);
+    rest.resize(200);              // then silence, because Linux is late
+    CHECK(r.pull(100, playing) == rest && playing && r.used(2) == 2);
+    CHECK(r.pull(5, playing) == std::vector<int16_t>(10) && playing);
+
+    // A release returns everything that still waits, before it is answered.
+    for (unsigned i = 0; i < 4; ++i) r.give(i, ramp(1, 200));
+    CHECK(r.cmd({r.STOP, 0}) == r.OK && r.used(2) == 2);
+    CHECK(r.cmd({r.RELEASE, 0}) == r.OK && r.used(2) == 6 && r.status(3) == r.OK);
+    CHECK(r.cmd({r.PREPARE, 0}) == r.OK && r.cmd({r.START, 0}) == r.OK);
+    CHECK(r.pull(5, playing) == std::vector<int16_t>(10) && playing);
+    r.give(0, ramp(1, 200));
+    r.init();                      // a reset drops it
+    CHECK(r.pull(5, playing) == std::vector<int16_t>(10) && !playing && !r.broken());
+
+    // The guest's memory is copied at once, so changing it later changes nothing.
+    r.play();
+    r.give(0, ramp(1, 20));
+    r.mem.store(r.kPixels + 4, uint64_t(0));
+    CHECK(r.pull(10, playing) == ramp(1, 20));
+}
+
+void sound_bad_data() {
+    SoundRig r;
+    r.give(0, ramp(1, 20));        // not prepared
+    CHECK(r.used(2) == 1 && r.status(0) == r.ERR && !r.broken());
+    r.play();
+    r.give(0, ramp(1, 20), 1);     // no such stream
+    r.give(1, ramp(1, 21));        // half a frame
+    r.give(2, {});
+    CHECK(r.used(2) == 4 && r.status(0) == r.ERR && r.status(1) == r.ERR && r.status(2) == r.ERR);
+    r.give(3, ramp(1, 20), 0, 3);  // recording does not exist
+    CHECK(r.used(3) == 1 && r.status(3) == r.ERR);
+
+    // No more than 1 MiB waits at a time.
+    for (unsigned i = 0; i < 6; ++i) {
+        r.desc(2, 3 * i, r.kPixels, 4, NEXT, 3 * i + 1);
+        r.desc(2, 3 * i + 1, 0x200000, 256 << 10, NEXT, 3 * i + 2);
+        r.desc(2, 3 * i + 2, r.status_at(i), 8, WRITE);
+        r.mem.store(r.kPixels, 0u);
+        r.push(2, 3 * i);
+    }
+    r.kick(2);
+    CHECK(r.used(2) == 6 && !r.broken());
+    bool playing;
+    for (int i = 0; i < 4; ++i) r.pull(65536, playing);
+    CHECK(r.used(2) == 10 && !r.broken());
+
+    for (int kind = 0; kind < 5; ++kind) {
+        r.init();
+        r.play();
+        r.mem.store(r.kPixels, 0u);
+        const uint64_t outside = kRam;
+        r.desc(2, 0, r.kPixels, kind == 0 ? 3 : 4, NEXT, 1);
+        r.desc(2, 1, kind == 1 ? outside : r.kPixels, 40, NEXT, 2);
+        r.desc(2, 2, kind == 2 ? outside : kind == 3 ? ~0ull - 3 : r.kResp, kind == 4 ? 7 : 8, WRITE);
+        if (kind == 0) r.desc(2, 0, r.kPixels, 3, NEXT, 2);
+        r.push(2, 0);
+        r.kick(2);
+        r.pull(100, playing);      // a bad place for the status shows only now
+        CHECK(r.broken());
+    }
+    r.init();
+    r.play();
+    CHECK(!r.broken());
+}
+
+void sound_fuzz() {
+    std::mt19937_64 rng(0x50D);
+    SoundRig r;
+    unsigned good = 0, failed = 0, played = 0;
+    std::atomic<bool> stop{false};
+    std::thread speaker([&] {      // as in real life, this runs at the same time
+        int16_t buffer[960];
+        while (!stop) played += r.dev->pull(buffer, 480, 0);
+    });
+    for (int i = 0; i < 200000; ++i) {
+        const uint32_t code = rng() % 32 ? 0x100 + uint32_t(rng() % 7) : uint32_t(rng());
+        std::vector<uint32_t> b{code, rng() % 32 == 0, 7680, 1920, 0, 2 | 5 << 8 | 7 << 16};
+        if (rng() % 8 == 0) b[1 + rng() % 5] = uint32_t(rng());
+        if (rng() % 32 == 0) b.erase(b.begin() + 1 + long(rng() % 5), b.end());
+        good += r.cmd(b, rng() % 64 ? 512 : uint32_t(rng() % 60)) == r.OK;
+        if (rng() % 4 == 0) {
+            const unsigned n = unsigned(rng() % 20);
+            r.give(n, ramp(0, 2 * (rng() % 1000) + (rng() % 32 == 0)), rng() % 32 == 0, 2 + (rng() % 16 == 0));
+        }
+        if (rng() % 256 == 0) {    // broken rings
+            const int q = int(rng() % 4);
+            r.desc(q, 0, rng() % 2 ? rng() : rng() % kRam, uint32_t(rng()), unsigned(rng() % 8), unsigned(rng()));
+            r.push(q, unsigned(rng() % 70));
+            r.kick(q);
+        }
+        if (r.broken()) {
+            ++failed;
+            r.init();
+        }
+    }
+    stop = true;
+    speaker.join();
+    CHECK(good > 20000 && failed > 100 && played > 100 && !r.irq.bad());
+    r.init();
+    r.play();
+}
+
 }  // namespace
 
 int main() {
@@ -1574,6 +1836,8 @@ int main() {
         {"net_threads", net_threads}, {"net_fuzz", net_fuzz},
         {"virtio_threads", virtio_threads}, {"gpu_basics", gpu_basics}, {"gpu_picture", gpu_picture}, {"gpu_pointer", gpu_pointer}, {"gpu_fuzz", gpu_fuzz},
         {"input_config", input_config}, {"input_events", input_events},
+        {"sound_control", sound_control}, {"sound_playing", sound_playing}, {"sound_bad_data", sound_bad_data},
+        {"sound_fuzz", sound_fuzz},
     };
     for (auto& t : tests) {
         auto start = std::chrono::steady_clock::now();

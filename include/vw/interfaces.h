@@ -80,6 +80,27 @@ public:
     virtual void set_pointer(const uint32_t* pixels, uint32_t hot_x, uint32_t hot_y) = 0;
 };
 
+// Sound is 16-bit stereo; a frame is one sample for each side.
+inline constexpr unsigned kSoundRate = 48000, kSoundChannels = 2;
+
+// Where sound comes from. Implemented by the sound card. Thread-safe.
+class SoundSource {
+public:
+    virtual ~SoundSource() = default;
+    // Fills all of out, with silence if there is nothing else. queued: frames that will
+    // be heard before these. False if nothing is playing at the moment.
+    virtual bool pull(int16_t* out, size_t frames, size_t queued) = 0;
+};
+
+// What plays it. Thread-safe, and must not call back into the sound card from wake().
+class SoundOut {
+public:
+    virtual ~SoundOut() = default;
+    // There is something to play. Calls pull() as soon as it is ready for it, and then
+    // at a steady pace for as long as that returns true.
+    virtual void wake() = 0;
+};
+
 // One Linux input event (see evdev.h).
 struct InputEvent {
     uint16_t type, code;

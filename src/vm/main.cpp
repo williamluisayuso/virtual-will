@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "vw/app.h"
+#include "vw/audio.h"
 #include "vw/boot.h"
 #include "vw/hypervisor.h"
 #include "vw/io.h"
@@ -72,6 +73,13 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
         tablet = VirtioInput::create(mem, *ioapic, VirtioInput::Kind::Tablet);
     }
 
+    std::unique_ptr<Speaker> speaker;
+    std::unique_ptr<VirtioSnd> sound;
+    if (cfg.sound) {
+        speaker = Speaker::create();
+        sound = VirtioSnd::create(mem, *ioapic, *speaker);
+    }
+
     CpuEntry entry;
     if (!cfg.kernel.empty()) {
         std::string cmdline = cfg.cmdline;
@@ -88,6 +96,11 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
             add_device(layout::kVirtioGpuBase, layout::kGsiVirtioGpu);
             add_device(layout::kKeyboardBase, layout::kGsiKeyboard);
             add_device(layout::kTabletBase, layout::kGsiTablet);
+        }
+        if (sound) {
+            add_device(layout::kSoundBase, layout::kGsiSound);
+            // Speakers can take longer to wake up than the one second that Linux waits.
+            cmdline += " virtio_snd.msg_timeout_ms=5000";
         }
         if (cfg.cpus > 1 && counters_agree() && cmdline.find("tsc=") == cmdline.npos)
             cmdline += " tsc=reliable";
@@ -108,6 +121,7 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
         keyboard->attach(bus);
         tablet->attach(bus);
     }
+    if (sound) sound->attach(bus);
     hv->set_eoi_listener(ioapic.get());
     hv->set_entry(entry);
 
@@ -116,13 +130,16 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
         UserNet* net;
         Console& console;
         Window* window;
+        Speaker* speaker;
         ~Stopper() {
             console.stop_input();
             if (window) window->disconnect();
+            if (speaker) speaker->stop();
             if (net) net->stop();
         }
-    } stopper{net.get(), console, window};
+    } stopper{net.get(), console, window, speaker.get()};
     platform->start();
+    if (speaker) speaker->start(*sound);
     if (net) {
         auto deliver = [&](const uint8_t* f, size_t len) { card->receive(f, len); };
         for (PortForward f : net->start(deliver, cfg.forwards))
@@ -143,6 +160,7 @@ vw::RunResult run_once(const vw::Config& cfg, vw::Console& console, vw::Window* 
     // Silence every other thread before anything is torn down.
     console.stop_input();
     if (window) window->disconnect();
+    if (speaker) speaker->stop();
     platform->stop();
     if (net) net->stop();
     return result;     // the serial port delivers its pending output as it goes

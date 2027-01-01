@@ -1,8 +1,9 @@
-"""Create a permanent Alpine Linux disk for Virtual Will. Works offline, except --desktop.
+"""Create a permanent Alpine Linux disk for Virtual Will. Works offline, except for the desktop.
 
 usage: python tools/install_linux.py [--size GB] [--output FILE]
        python tools/install_linux.py --desktop           (downloads a graphical desktop)
        python tools/install_linux.py --enable-network    (for a disk made before 0.2)
+       python tools/install_linux.py --enable-sound      (for a desktop made before 0.7)
 
 Needs bin/virtual-will.exe and the Alpine files in images/ (see README.md).
 Never overwrites an existing disk.
@@ -121,7 +122,7 @@ def install(output, size_gb, network, desktop):
         make_sparse(partial, size_gb << 30)
         ok, log = run_helper(initrd, "install.sh", partial, "" if network else "vw_no_network")
         if ok and desktop:
-            initrd = write_initrd(work, ["desktop.sh"])
+            initrd = write_initrd(work, ["desktop.sh", "sound.sh"])
             options = f"vw_keyboard={windows_keyboard()} vw_timezone={windows_timezone()}"
             ok, log = run_helper(initrd, "desktop.sh", partial, options, net=True, timeout=1800)
         if not ok:
@@ -132,7 +133,8 @@ def install(output, size_gb, network, desktop):
     print(f"Done: {output}\nStart it with {how}.")
 
 
-def enable_network(disk):
+def change(disk, scripts, net, done):
+    """Runs the first script on an existing disk, after making a backup."""
     if not os.path.exists(disk):
         sys.exit(f"{disk} does not exist.")
     backup = os.path.splitext(disk)[0] + "-backup.img"
@@ -153,10 +155,10 @@ def enable_network(disk):
                     target.seek(at)
                     target.write(block)
     with tempfile.TemporaryDirectory(prefix="vw-install-") as work:
-        ok, log = run_helper(write_initrd(work, ["enable_network.sh", "network.sh"]), "enable_network.sh", disk)
+        ok, log = run_helper(write_initrd(work, scripts), scripts[0], disk, net=net, timeout=900)
     if not ok:
         sys.exit(log + f"\nThis did not work. Your files are safe in {backup}")
-    print("Done: Linux will connect at the next start. Delete the backup once you are happy with it.")
+    print(f"Done: {done}. Delete the backup once you are happy with it.")
 
 
 def main():
@@ -168,18 +170,22 @@ def main():
     p.add_argument("--no-network", action="store_true", help="install without network settings")
     p.add_argument("--enable-network", action="store_true",
                    help="back up an existing disk and turn on networking in it")
+    p.add_argument("--enable-sound", action="store_true",
+                   help="back up an existing desktop disk and add sound to it; needs internet")
     args = p.parse_args()
-    if args.desktop and (args.no_network or args.enable_network):
-        p.error("--desktop cannot be combined with the network options")
+    if args.desktop + args.no_network + args.enable_network + args.enable_sound > 1:
+        p.error("choose only one of --desktop, --no-network, --enable-network and --enable-sound")
     size = args.size if args.size is not None else 16 if args.desktop else 4
     if not (3 if args.desktop else 1) <= size <= 64:
         p.error("--size must be from 1 to 64, and at least 3 with --desktop")
-    output = os.path.abspath(args.output or os.path.join(IMAGES, "desktop-disk.img" if args.desktop else "linux-disk.img"))
+    output = os.path.abspath(args.output or os.path.join(IMAGES, "desktop-disk.img" if args.desktop or args.enable_sound else "linux-disk.img"))
     for needed in (VM, ISO, os.path.join(BOOT, "vmlinuz-virt"), os.path.join(BOOT, "initramfs-virt")):
         if not os.path.exists(needed):
             sys.exit(f"missing: {needed}\nSee README.md for how to get it.")
     if args.enable_network:
-        enable_network(output)
+        change(output, ["enable_network.sh", "network.sh"], False, "Linux will connect at the next start")
+    elif args.enable_sound:
+        change(output, ["enable_sound.sh", "sound.sh"], True, "the desktop has sound from the next start")
     else:
         install(output, size, not args.no_network, args.desktop)
 

@@ -81,6 +81,9 @@ packages from Alpine's servers and needs about 1.2 GB), then start it:
     python tools\install_linux.py --desktop
     .\boot-linux.cmd desktop
 
+A desktop that was made before version 0.7 has no sound yet. Shut it down and run
+`python tools\install_linux.py --enable-sound` once; it makes a backup first.
+
 It has its own disk, `images/desktop-disk.img`, so the text system stays as it is. It uses
 2 GB of memory and 4 processor cores; `--memory 1G` works for light use, and `--cpus 2`
 leaves more of the PC to Windows. The user is called `user`, without a
@@ -91,11 +94,14 @@ password, and `doas` runs a command as root: `doas apk add gimp`.
 - The mouse moves in and out of the window freely. The window can be resized; the
   picture is scaled.
 - The keyboard layout and time zone are copied from Windows during installation.
-- There is no 3D, sound or shared clipboard, and the processor draws everything.
+- Sound plays through whatever Windows uses, such as speakers or headphones. Linux has a
+  volume button at the top right, and Windows' volume mixer lists Virtual Will. The first sound after
+  a quiet moment can start half a second late. Linux cannot use the microphone.
+- There is no 3D or shared clipboard, and the processor draws everything.
 
 End-to-end tests: `python tests/linux_boot.py basic` (or `disk`, `reboot`,
-`installed`, `net`, `cpus`, `window`, `desktop`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
+`installed`, `net`, `cpus`, `window`, `sound`, `desktop`, `repeat 5`). Set `VW_EXE` to test another copy of the program.
 
 ## Status
-Version 0.6: up to 8 CPUs, up to 3 GB of RAM, text console, screen, one disk, internet. Tested on an AMD
+Version 0.7: up to 8 CPUs, up to 3 GB of RAM, text console, screen, sound, one disk, internet. Tested on an AMD
 CPU only. See [DESIGN.md](DESIGN.md).

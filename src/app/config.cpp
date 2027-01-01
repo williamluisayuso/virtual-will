@@ -89,7 +89,7 @@ Config parse_args(const std::vector<std::string>& args) {
         if (eq != std::string::npos) inline_value = arg.substr(eq + 1);
 
         const bool is_flag = name == "--read-only" || name == "--net" || name == "--no-reboot" || name == "--display" ||
-                             is_help(name) || is_version(name);
+                             name == "--sound" || is_help(name) || is_version(name);
         const bool takes_value = name == "--kernel" || name == "--flat" || name == "--initrd" ||
                                  name == "--cmdline" || name == "--disk" || name == "--memory" ||
                                  name == "--forward" || name == "--cpus";
@@ -98,7 +98,8 @@ Config parse_args(const std::vector<std::string>& args) {
         if (!seen.insert(name).second && name != "--forward") fail(name + " was given more than once");
         if (is_flag) {
             bool& flag = name == "--net" ? cfg.net : name == "--no-reboot" ? cfg.no_reboot
-                       : name == "--display" ? cfg.display : cfg.disk_read_only;   // no other flag gets here
+                       : name == "--display" ? cfg.display : name == "--sound" ? cfg.sound
+                       : cfg.disk_read_only;   // no other flag gets here
             flag = true;
             continue;
         }
@@ -162,6 +163,7 @@ Options:
   --memory <size>    guest RAM, such as 512M or 2G; 16M to 3G (default: 256M)
   --cpus <n>         processor cores, 1 to 8 (default: 1)
   --display          a screen, keyboard and mouse in a window
+  --sound            play the guest's sound on this PC; it cannot use the microphone
   --no-reboot        close when the guest reboots, instead of starting it again
   -h, --help         show this help
   -V, --version      show the version
@@ -179,6 +181,6 @@ Keys:
 )";
 }
 
-std::string version_text() { return "Virtual Will 0.6.0"; }
+std::string version_text() { return "Virtual Will 0.7.0"; }
 
 }  // namespace vw
